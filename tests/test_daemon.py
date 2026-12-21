@@ -626,7 +626,7 @@ def test_a_signalled_run_finishes_the_tick_it_is_in(cfg, tmp_path):
 def test_the_daemon_holds_no_authoritative_state(cfg, tmp_path):
     """Parent §9. Everything the daemon carries is either reconstructible from
     the log and the ledger, or bounded and disposable -- so `kill -9` costs
-    idle timers and nothing else."""
+    only the bounded repeats named at `FleetState` and `_unreadable`."""
     daemon, gh, herdr = _daemon(cfg, tmp_path)
     gh.create_issue("Fix LID", "b", READY)
     daemon.tick(T0)

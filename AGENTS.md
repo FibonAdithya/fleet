@@ -102,10 +102,14 @@ each is easy to break while believing you are making progress.
 6. **The daemon holds no authoritative state, and the core has no clock.**
    Task state lives in labels, ownership in the assignee, and the night's
    spend is rebuilt from the run log by run id, so `fleet run` resumes by
-   default and a restart loses only idle timers. `decide`, `expand`, `cost`
-   and `simulate` take `now` as an argument and do no I/O; a test that sleeps
-   to synchronise, or a `datetime.now()` inside the core, would pass today and
-   flake on a loaded box. See `src/fleet/daemon.py::Daemon` and
+   default. A restart costs only bounded repeats: idle timers start again, a
+   few counters start from zero, and a still-broken ledger row is reported once
+   more. None of them grows with how long the fleet has run, so do not add
+   carried state whose loss would. `src/fleet/model.py::FleetState` names the
+   cost of each field. `decide`, `expand`, `cost` and `simulate` take `now` as
+   an argument and do no I/O; a test that sleeps to synchronise, or a
+   `datetime.now()` inside the core, would pass today and flake on a loaded
+   box. See `src/fleet/daemon.py::Daemon` and
    `docs/runbook.md#running-the-daemon`.
 
 7. **`date-time` format checking exists only because `rfc3339-validator` is
