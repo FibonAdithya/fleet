@@ -682,3 +682,23 @@ def test_apply_does_not_ensure_static_labels(cfg):
         [SetLabels(task=number, add=("fleet:claimed", "fleet:attempt-2"), remove=("fleet:ready",))]
     )
     assert gh.ensured_labels == set()
+
+
+def test_a_label_removal_that_fails_is_recorded_with_its_task_and_raised(cfg):
+    """fleet#4: a SetLabels whose add landed and whose remove did not leaves the
+    row with two state labels. The error still raises, as before, but is
+    recorded first with the task number, so the half-done move is visible."""
+    gh = FakeGh()
+    number = _issue(gh)
+
+    def _refuse(issue, names):
+        raise GhError("gh issue edit failed: HTTP 502")
+
+    gh.remove_labels = _refuse
+    ex = _executor(cfg, gh)
+    with pytest.raises(GhError, match="HTTP 502"):
+        ex.apply([SetLabels(task=number, add=("fleet:claimed",), remove=("fleet:ready",))])
+    assert len(ex.failures) == 1
+    assert ex.failures[0].startswith(f"task {number}: ")
+    assert "fleet:ready" in ex.failures[0]
+    assert "HTTP 502" in ex.failures[0]

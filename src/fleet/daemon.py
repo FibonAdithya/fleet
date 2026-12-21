@@ -170,7 +170,18 @@ class Daemon:
         budget, rather than the reverse.
         """
         self.tick_number += 1
-        ledger = read_ledger(self.gh, self.policy.area_names, login=self.login)
+        skipped: set[int] = set()
+
+        def _skip(number: int, exc: Exception) -> None:
+            # Logged and recorded once per tick, like every other failure: the
+            # row stays unreadable until a human fixes its labels, and `fleet
+            # status` is where the operator looks for why it is not moving.
+            skipped.add(number)
+            message = f"task {number}: unreadable ledger row, skipped: {exc}"
+            _LOG.warning("tick %s %s", self.tick_number, message)
+            self.failures.append(message)
+
+        ledger = read_ledger(self.gh, self.policy.area_names, login=self.login, on_bad_row=_skip)
         agents = self.executor.agents()
         # After the read, never before. `RealHerdr.unpriced` reports what the
         # LAST snapshot could not price, so asking first answers for the
@@ -179,6 +190,14 @@ class Daemon:
         # lifts it.
         unpriced = sorted(self.executor.unpriced())
         intents, state = decide(self.state, ledger, self.policy, agents, now)
+        if skipped:
+            # A skipped row is absent from the ledger decide saw, not gone from
+            # GitHub. decide's orphan pass retires any agent whose task has no
+            # live row, so unfiltered a working agent on that row would be
+            # stopped and its worktree removed because its labels could not be
+            # read. Dropped here, the same way a drain drops starts, because
+            # decide is pure and was never told the row exists.
+            intents = [i for i in intents if getattr(i, "task", None) not in skipped]
 
         if unpriced:
             # Drain, do not kill. Dropping the starts stops new spend; the reap

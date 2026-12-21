@@ -725,3 +725,60 @@ def test_an_agent_whose_stop_keeps_failing_is_charged_once(cfg, tmp_path):
     # The log and the live figure are the same number, or the restart resumes on
     # a different budget from the one it stopped with.
     assert spent_from_log(tmp_path / "run.jsonl", run_id="r1") == pytest.approx(2.0)
+
+
+# ------------------------------------------------- an unreadable row (fleet#4)
+
+#: Issue 18 on the night of 2026-12-20: two state labels, which `ledger._state`
+#: refuses to read.
+TWO_STATES = ["fleet:claimed", "fleet:ready", "fleet:attempt-1", "area:train", "class:patch"]
+
+
+def _logged_tasks(tmp_path):
+    """The task of every logged intent. A tick that emits nothing writes no log
+    file at all, which reads as no intents rather than as an error."""
+    path = tmp_path / "run.jsonl"
+    if not path.exists():
+        return []
+    return [e["intent"].get("task") for e in runlog_module.read(path)]
+
+
+def test_one_unreadable_row_does_not_stop_the_fleet(cfg, tmp_path):
+    """fleet#4: one row with two state labels failed every tick for 88 ticks,
+    and no task anywhere progressed. The tick now reads past it: the healthy row
+    is dispatched and the bad row is in the snapshot's failures, by number."""
+    daemon, gh, herdr = _daemon(cfg, tmp_path)
+    bad = gh.create_issue("Broken", "b", TWO_STATES)
+    good = gh.create_issue("Fix LID", "b", READY)
+    snapshot = daemon.tick(T0)
+    assert good in herdr.worktrees
+    assert "fleet:claimed" in gh.get_issue(good)["labels"]
+    lines = [line for line in snapshot.failures if f"task {bad}" in line]
+    assert len(lines) == 1
+    assert "more than one state label" in lines[0]
+
+
+def test_an_unreadable_row_draws_no_intent(cfg, tmp_path):
+    """Read as anything -- `triage`, `ready` -- the row would be acted on with a
+    state it may not be in. Left out, it draws nothing and keeps its labels."""
+    daemon, gh, herdr = _daemon(cfg, tmp_path)
+    bad = gh.create_issue("Broken", "b", TWO_STATES)
+    before = list(gh.get_issue(bad)["labels"])
+    daemon.tick(T0)
+    assert bad not in _logged_tasks(tmp_path)
+    assert gh.get_issue(bad)["labels"] == before
+    assert bad not in herdr.worktrees
+
+
+def test_an_unreadable_row_keeps_its_working_agent(cfg, tmp_path):
+    """decide's orphan pass retires any agent whose task has no live ledger row,
+    and a skipped row has none. Unfiltered, a working agent on the bad row would
+    be stopped and its worktree removed because its labels were unreadable."""
+    daemon, gh, herdr = _daemon(cfg, tmp_path)
+    bad = gh.create_issue("Broken", "b", TWO_STATES)
+    herdr.create_worktree(bad, "broken", "integration")
+    herdr.add_agent(task=bad, status="working", change_seq=1)
+    daemon.tick(T0)
+    assert [a.task for a in herdr.agents()] == [bad]
+    assert bad in herdr.worktrees
+    assert bad not in _logged_tasks(tmp_path)
