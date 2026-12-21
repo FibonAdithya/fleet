@@ -1263,6 +1263,52 @@ def test_a_freshly_started_agent_has_no_session_id_yet():
     assert parsed[0].cost_usd == 0.0
 
 
+_PRICES = {"m": {"input": 1.0, "output": 1.0, "cache_read": 1.0, "cache_write": 1.0}}
+
+
+@pytest.mark.parametrize("status", ["working", "done"])
+def test_an_agent_that_has_run_with_no_session_id_is_unpriced(status):
+    """herdr learns a Claude session id from the SessionStart hook in
+    ~/.claude/settings.json, and Claude Code runs that hook before it takes its
+    first prompt. An agent herdr reports as working or done has taken one, so a
+    missing id there means the hook is not registered, not that the agent is
+    new. On the box (2026-12-21) that read every agent as free for two nights:
+    no ceiling could fire, stall detection saw no progress and the model check
+    never ran. It is collected like an unpriced model, which arms the drain."""
+    agent = _agent(str(ROOT / "5-slug"), agent_status=status, agent_session=None)
+    providers = {"claude": ClaudeProvider(projects_dir=Path("/nonexistent"))}
+    unpriced: set[str] = set()
+    parsed = parse_snapshot(
+        _snapshot([agent]), ROOT, providers=providers, prices=_PRICES, unpriced=unpriced
+    )
+    assert [a.task for a in parsed] == [5]
+    (message,) = unpriced
+    assert "no session id" in message
+    assert "herdr integration install claude" in message
+
+
+def test_an_agent_that_has_run_with_no_session_id_raises_without_a_collector():
+    agent = _agent(str(ROOT / "5-slug"), agent_status="working", agent_session=None)
+    providers = {"claude": ClaudeProvider(projects_dir=Path("/nonexistent"))}
+    with pytest.raises(UnpricedModel, match="no session id"):
+        parse_snapshot(_snapshot([agent]), ROOT, providers=providers, prices=_PRICES)
+
+
+@pytest.mark.parametrize("status", ["idle", "blocked", "unknown"])
+def test_an_agent_with_no_session_id_that_has_not_run_is_not_unpriced(status):
+    """Before its first prompt an agent may have no id yet -- the captured
+    just-started record is `blocked` at a dialog with no `agent_session` -- and
+    draining the fleet over that race would stop every dispatch after it."""
+    agent = _agent(str(ROOT / "5-slug"), agent_status=status, agent_session=None)
+    providers = {"claude": ClaudeProvider(projects_dir=Path("/nonexistent"))}
+    unpriced: set[str] = set()
+    parsed = parse_snapshot(
+        _snapshot([agent]), ROOT, providers=providers, prices=_PRICES, unpriced=unpriced
+    )
+    assert parsed[0].cost_usd == 0.0
+    assert unpriced == set()
+
+
 def test_real_run_raises_herdr_error_carrying_stderr(tmp_path):
     """CalledProcessError carries argv and an exit code but not stderr, which is
     where herdr puts the reason -- `{"code":"dirty_worktree_requires_force"}`

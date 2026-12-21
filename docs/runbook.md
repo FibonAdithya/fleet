@@ -351,14 +351,23 @@ The guard keys on the *field* being non-empty, not on the record existing: a
 single local rollout carries 35 `world_state` records, and refusing on the
 type alone would drain every codex agent on the box.
 
-**The codex session id herdr reports is environment state, not repo state.**
-It reaches herdr via `~/.codex/herdr-agent-state.sh`, a `SessionStart` hook on
-the run box that calls `pane.report_agent_session` — nothing in this repo can
-confirm it is installed. If it is missing, every codex agent's transcript is
-unresolvable, every codex agent reads as free with an empty `unpriced`
-collector, and the drain this whole design relies on never arms. Confirm the
-hook is present before a graded run, the same way the breakdown shape above
-is confirmed.
+**The session id herdr reports is environment state, not repo state.**
+It reaches herdr via a `SessionStart` hook on the run box that calls
+`pane.report_agent_session`: `~/.codex/herdr-agent-state.sh` for codex, and
+`~/.claude/hooks/herdr-agent-state.sh` registered in `~/.claude/settings.json`
+for Claude. Nothing in this repo can confirm it is installed, and
+`herdr integration status` checks only the script, not the settings entry. On
+tig-adi the Claude entry was lost when `~/.claude/settings.json` was rewritten, and two
+fairvalue nights (2026-12-21) recorded every agent as free.
+
+`parse_snapshot` now refuses that case for an agent herdr reports as `working`
+or `done`: the hook runs before the agent takes its first prompt, so an agent
+that has taken one and has no id is missing the hook. The message names
+`herdr integration install <kind>` and goes to `unpriced`, which drains the
+fleet. An `idle`, `blocked` or `unknown` agent with no id still reads as 0.0,
+because that can be an agent that has not started its session yet. Run
+`herdr integration install claude` (and `codex`) on the box before a graded
+run.
 
 **One more asymmetry worth knowing at 2am:** a codex transcript naming two
 models raises `UnpricedTranscript` and drains the whole fleet, while the same
