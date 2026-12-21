@@ -50,6 +50,11 @@ STATUS = {
     "blocked": "dirty",
 }
 
+#: herdr statuses that mean the agent has taken a prompt, and so has run its
+#: SessionStart hook. `idle`, `blocked` and `unknown` can all precede the first
+#: prompt: the captured just-started record is `blocked` with no session.
+RAN_STATUSES = frozenset({"working", "done"})
+
 _LEADING_NUMBER = re.compile(r"^(\d+)(?:-|$)")
 
 
@@ -366,6 +371,28 @@ def parse_snapshot(
                             # substitution mid-session -- the very thing a later
                             # task's check exists to catch -- pass vacuously.
                             model = MULTIPLE_MODELS
+        elif (
+            providers is not None
+            and prices is not None
+            and agent.get("agent_status") in RAN_STATUSES
+            and providers.get(agent.get("agent")) is not None
+        ):
+            # herdr learns a session id from the agent's SessionStart hook, which
+            # runs before the agent takes its first prompt. Working or done means it
+            # has taken one, so no id here is a missing hook, not a new agent, and
+            # reading it as free switches the ceiling off for the whole night.
+            kind = agent.get("agent")
+            message = (
+                f"herdr reports no session id for the {kind} agent in "
+                f"{agent.get('cwd')} (status {agent.get('agent_status')}), so its "
+                "transcript and spend cannot be read. Reading it as free would leave "
+                "the ceiling off. herdr learns the id from its hook in the agent's "
+                f"settings; register it with `herdr integration install {kind}` "
+                "(`herdr integration status` checks only the hook script)."
+            )
+            if unpriced is None:
+                raise UnpricedModel(message)
+            unpriced.add(message)
         out.append(
             AgentState(
                 task=task,
