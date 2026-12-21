@@ -632,7 +632,11 @@ def _unroutable(ledger: list[Task], policy: Policy) -> list[Intent]:
 
 
 def _dispatch(
-    ledger: list[Task], policy: Policy, agents: list[AgentState], spent_usd: float
+    ledger: list[Task],
+    policy: Policy,
+    agents: list[AgentState],
+    spent_usd: float,
+    frozen: frozenset[int] = frozenset(),
 ) -> list[Intent]:
     committed = spent_usd + sum(a.cost_usd for a in agents)
     # No `fleet_usd > 0` guard: that turned a misconfigured ceiling into no
@@ -652,6 +656,11 @@ def _dispatch(
     # already had one, in the same worktree.
     busy = {a.task for a in agents}
     integrators = {t.number for t in live if _writes_integration(t)}
+    # An unreadable row (fleet#4) with a running agent: its area and state are
+    # unknown, so we cannot hold its area and it may be an integrator. While it
+    # runs we start no new task and no integrator; ordinary continuations of
+    # rows we can read still go ahead. With no agent it holds nothing.
+    frozen_running = frozen & busy
     intents: list[Intent] = []
     # One integrator at a time, armed by whichever pass starts one. Pass 2 never
     # sees pass 1's arming -- a continued integrator is itself a live row that
@@ -689,7 +698,7 @@ def _dispatch(
             continue
         if task.number in busy:
             continue
-        if _writes_integration(task) and (integrating or running_integrators):
+        if _writes_integration(task) and (integrating or running_integrators or frozen_running):
             continue
         role = _role_for(task, policy)
         if role is None:
@@ -707,7 +716,7 @@ def _dispatch(
     # integration-lock.yaml pins the distinction: a live integrator blocks all
     # new dispatch, while one dispatched by this tick blocks only other
     # integrators in the same tick.
-    if integrators:
+    if integrators or frozen_running:
         return intents
 
     held = {t.area for t in live if t.area}
@@ -823,7 +832,7 @@ def decide(
     intents += _adopt(open_ledger, policy, now)
     intents += _unblock(open_ledger, ledger)
     intents += _unroutable(open_ledger, policy)
-    intents += _dispatch(open_ledger, policy, agents, prev.spent_usd)
+    intents += _dispatch(open_ledger, policy, agents, prev.spent_usd, frozen)
     # An observation describes one agent's sequence, so it dies with that agent:
     # carried forward past the reap, the task's NEXT agent inherits a `since`
     # from the dead one -- a stall timer already running before the replacement

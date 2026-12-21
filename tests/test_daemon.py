@@ -645,6 +645,9 @@ def test_the_daemon_holds_no_authoritative_state(cfg, tmp_path):
         "snapshot",
         "state",
         "failures",
+        # Disposable: losing it on a restart reports a still-broken row once
+        # more, and nothing else.
+        "_unreadable",
     }
 
 
@@ -803,3 +806,35 @@ def test_an_unreadable_row_with_a_costed_agent_keeps_spend_and_log_in_step(cfg, 
     daemon.tick(T0)
     assert daemon.state.spent_usd == spent_from_log(tmp_path / "run.jsonl", run_id="r1")
     assert [a.task for a in herdr.agents()] == [bad]
+
+
+def test_no_new_task_starts_while_an_unreadable_row_has_a_running_agent(cfg, tmp_path):
+    """The unreadable row's area and state are unknown, so its agent's area
+    cannot be held and it may be an integrator. While it runs, we start nothing
+    new rather than risk two agents in one area. Review finding on #7."""
+    daemon, gh, herdr = _daemon(cfg, tmp_path)
+    bad = gh.create_issue("Broken", "b", TWO_STATES)
+    herdr.create_worktree(bad, "broken", "integration")
+    herdr.add_agent(task=bad, status="working", change_seq=1)
+    ready = gh.create_issue("Ready", "b", READY)
+    daemon.tick(T0)
+    assert ready not in _logged_tasks(tmp_path)
+
+
+def test_an_unreadable_row_with_no_agent_holds_nothing_back(cfg, tmp_path):
+    daemon, gh, herdr = _daemon(cfg, tmp_path)
+    gh.create_issue("Broken", "b", TWO_STATES)
+    ready = gh.create_issue("Ready", "b", READY)
+    daemon.tick(T0)
+    assert ready in _logged_tasks(tmp_path)
+
+
+def test_an_unreadable_row_is_reported_once_not_every_tick(cfg, tmp_path):
+    """`failures` is bounded. One entry per tick for a row that stays broken
+    until a human fixes it evicts every other failure after a night. Review
+    finding on #7."""
+    daemon, gh, _ = _daemon(cfg, tmp_path)
+    bad = gh.create_issue("Broken", "b", TWO_STATES)
+    for minute in range(3):
+        daemon.tick(T0 + timedelta(minutes=minute))
+    assert sum(f"task {bad}:" in f for f in daemon.snapshot.failures) == 1
