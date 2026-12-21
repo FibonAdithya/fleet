@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import UTC, datetime
 from typing import get_args
 
 import pytest
@@ -314,6 +315,65 @@ def test_a_stop_of_an_agent_herdr_says_is_gone_still_removes_the_worktree(cfg):
     herdr._agents.pop(number)
     ex.apply([StopAgent(task=number)])
     assert number in herdr.removed
+
+
+# --- the last screen is saved before the worktree goes (fleet#3) -----------
+
+_STOPPED_AT = datetime(2026, 12, 20, 23, 16, 5, tzinfo=UTC)
+
+
+class _ScreenCheckingHerdr(FakeHerdr):
+    """Records which screen files existed when the worktree was removed."""
+
+    def __init__(self, screens_dir):
+        super().__init__()
+        self.screens_dir = screens_dir
+        self.saved_before_removal: list[str] | None = None
+
+    def remove_worktree(self, task: int) -> None:
+        self.saved_before_removal = (
+            sorted(p.name for p in self.screens_dir.glob("*.txt"))
+            if self.screens_dir.is_dir()
+            else []
+        )
+        super().remove_worktree(task)
+
+
+def test_a_stop_saves_the_last_screen_before_removing_the_worktree(cfg):
+    """Catches saving after the removal. The screen is the only record of why
+    an agent exited, and in the trust-dialog case it is all there is."""
+    screens = cfg.runlog_path.parent / "screens"
+    gh, herdr = FakeGh(), _ScreenCheckingHerdr(screens)
+    _role(cfg)
+    number = _issue(gh)
+    ex = HerdrExecutor(herdr, gh, cfg, owner="FibonAdithya", clock=lambda: _STOPPED_AT)
+    ex.apply([StartAgent(task=number, role="implementer", base="integration")])
+    herdr.screens[number] = "Claude Code didn't start because this folder isn't trusted"
+    ex.apply([StopAgent(task=number)])
+    name = f"{number}-2026-12-20T23-16-05Z.txt"
+    assert herdr.saved_before_removal == [name]
+    assert (screens / name).read_text() == herdr.screens[number]
+    assert number in herdr.removed
+    assert any(str(screens / name) in line and f"task {number}" in line for line in ex.failures)
+
+
+class _UnreadableHerdr(FakeHerdr):
+    def read_screen(self, task: int) -> str:
+        raise HerdrError(f"herdr pane read for task {task} failed", code="pane_not_found")
+
+
+def test_a_screen_that_cannot_be_read_does_not_block_the_removal(cfg):
+    """Catches a read failure skipping the removal. The screen is best effort;
+    a worktree left behind fails the task's next dispatch on the occupied path."""
+    gh, herdr = FakeGh(), _UnreadableHerdr()
+    _role(cfg)
+    number = _issue(gh)
+    ex = _executor(cfg, gh, herdr)
+    ex.apply([StartAgent(task=number, role="implementer", base="integration")])
+    ex.apply([StopAgent(task=number)])
+    assert number in herdr.removed
+    assert number not in herdr.worktrees
+    assert any("pane_not_found" in line and f"task {number}" in line for line in ex.failures)
 
 
 class _UnstartableHerdr(FakeHerdr):

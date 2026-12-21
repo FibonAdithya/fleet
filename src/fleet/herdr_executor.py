@@ -11,6 +11,8 @@ import json
 import logging
 import re
 from collections import deque
+from collections.abc import Callable
+from datetime import UTC, datetime
 
 from fleet import labels as labels_module
 from fleet import packet as packet_module
@@ -165,12 +167,19 @@ class HerdrExecutor:
     """Implements M2's Executor against real worktrees, agents and GitHub."""
 
     def __init__(
-        self, herdr: Herdr, gh: GhClient, cfg: FleetConfig, owner: str | None = None
+        self,
+        herdr: Herdr,
+        gh: GhClient,
+        cfg: FleetConfig,
+        owner: str | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.herdr = herdr
         self.gh = gh
         self.cfg = cfg
         self.owner = owner
+        #: Names the saved screen files. Injected so a test fixes the name.
+        self.clock = clock
         #: Cleanup failures this executor swallowed, newest last and bounded.
         #: A hand-off buffer, not a record: `Daemon.tick` empties it every tick
         #: into the one bounded record the snapshot publishes, so there is
@@ -316,12 +325,51 @@ class HerdrExecutor:
         worktree on the first of those deletes a LIVE agent's checkout while it
         keeps running and spending, and the orphan rule re-emits `Retire` every
         tick, so it would repeat in silence.
+
+        Before the worktree goes we save the agent's last screen under
+        `<run log dir>/screens/`, because once the agent and its checkout are
+        gone the screen is the only record of why it stopped: an agent that
+        exits at a dialog leaves nothing in the ledger or the transcript. We
+        read it before the stop, while the agent still shows what it was
+        doing, and write it only when the removal goes ahead, so a stop that
+        keeps failing does not write a file every tick. Both the read and the
+        write are best effort and never block the removal.
         """
+        screen = self._read_screen(task)
         if not self._stop_agent(task):
             # The agent may still be running. Its checkout is still its own, and
             # the next tick gets to try the stop again.
             return
+        if screen is not None:
+            self._save_screen(task, screen)
         self._best_effort(task, "remove worktree", self.herdr.remove_worktree)
+
+    def _read_screen(self, task: int) -> str | None:
+        try:
+            return self.herdr.read_screen(task)
+        except HerdrError as exc:
+            # `agent_not_found` from the read means there is neither an agent
+            # nor a pane to read, so there is no screen to lose. The stop that
+            # follows records the same code, and a second line for it would
+            # only repeat that.
+            if exc.code not in AGENT_ABSENT_CODES:
+                self._record(task, "read the last screen", exc)
+            return None
+
+    def _save_screen(self, task: int, screen: str) -> None:
+        stamp = self.clock().astimezone(UTC).strftime("%Y-%m-%dT%H-%M-%SZ")
+        path = self.cfg.runlog_path.parent / "screens" / f"{task}-{stamp}.txt"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(screen, encoding="utf-8")
+        except OSError as exc:
+            message = f"task {task}: could not save the last screen to {path}: {exc}"
+            _LOG.warning("%s", message)
+            self.failures.append(message)
+            return
+        message = f"task {task}: saved the last screen to {path}"
+        _LOG.info("%s", message)
+        self.failures.append(message)
 
     def _stop_agent(self, task: int) -> bool:
         """Stop the agent. True when it is known not to be running afterwards."""
