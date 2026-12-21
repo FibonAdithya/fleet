@@ -160,9 +160,12 @@ works before leaving the daemon running unattended overnight:
 The run log (`[daemon] runlog`, default `<repo>/.fleet/run.jsonl`) is the
 night's durable memory: every intent the daemon decided on, with the cost it
 finalised, one JSON line per entry. A restart rebuilds `spent_usd` for the
-night by summing this file's entries for the same run id — the only state a
-restart loses is the idle timers, so a stall in progress is noticed up to
-`stall_minutes` late rather than forgotten.
+night by summing this file's entries for the same run id. What a restart
+loses is bounded and listed at `FleetState` in `src/fleet/model.py`: idle
+timers restart, so a stall in progress is noticed up to `stall_minutes` late
+rather than forgotten; a live task may get one extra continuation; a stuck
+agent may be charged once more; and a task whose starts keep failing gets up to
+`max_attempts` more before it is escalated.
 
 **What counts as a stall.** An agent is released as `stalled` when, for
 `stall_minutes`, neither herdr's `state_change_seq` nor the combined size of its
@@ -482,7 +485,10 @@ than an approval bound to the base SHA or to the integration branch.
 
 Two kinds of escalation exist. The allocator's own (stalled,
 attempts_exhausted and the like) start with the exact line
-`<!-- fleet:escalation reason=<reason> -->`. Chain-outcome and fallback
+`<!-- fleet:escalation reason=<reason> -->`. One of them, `start_failed`, means
+that `max_attempts` starts in a row produced no agent, for example because the
+worktree could not be created or the agent quit at once; `fleet status`
+failures and the run log show each attempt. Chain-outcome and fallback
 escalations are written through `commands.do_escalate` as a `fleet.handoff.v1`
 packet to `human`, with no marker line. `fleet.escalation.latest` reads either
 kind.

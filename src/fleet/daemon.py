@@ -2,8 +2,9 @@
 
 Holds no authoritative state. Task state lives in labels, ownership in the
 assignee, and the night's spend is rebuilt from the run log -- so a restart costs
-one thing: idle timers start again, and a stall in progress is noticed up to
-stall_minutes late.
+only the bounded repeats listed at `FleetState`: idle timers start again, so a
+stall in progress is noticed up to stall_minutes late, and a few counters start
+from zero.
 
 No clock of its own. `tick` takes `now`, and `run` takes the function that
 produces it, so every test states the time it means instead of sleeping until
