@@ -281,6 +281,7 @@ def _reap(
     observations: dict[int, Observation],
     now: datetime,
     dispatched: dict[int, str],
+    frozen: frozenset[int] = frozenset(),
 ) -> list[Intent]:
     """Status first, cost second, per spec §5's table read in order.
 
@@ -513,10 +514,14 @@ def _reap(
     # same task number is also absent from every live row -- the orphan
     # condition, verbatim. Without excluding a task already producing an
     # intent this pass, that shape doubles the Retire.
+    #
+    # `frozen` are rows the reader could not parse (fleet#4). They are absent
+    # from the ledger but not from GitHub, so their agents are not orphans: we
+    # leave them alone, and charge nothing for them, until the row reads again.
     handled = {i.task for i in intents}
     live_rows = {task.number for task in ledger if task.state in _LIVE}
     for agent in agents:
-        if agent.task in handled or agent.task in live_rows:
+        if agent.task in handled or agent.task in live_rows or agent.task in frozen:
             continue
         intents.append(Retire(task=agent.task))
     return intents
@@ -801,8 +806,12 @@ def decide(
     policy: Policy,
     agents: list[AgentState],
     now: datetime,
+    frozen: frozenset[int] = frozenset(),
 ) -> tuple[list[Intent], FleetState]:
-    """A closed issue is not a task. See `_open`."""
+    """A closed issue is not a task. See `_open`.
+
+    `frozen` names tasks whose ledger row could not be read this tick. decide
+    emits no intent for them, so no agent of theirs is retired or charged."""
     observations = _observe(prev, agents, now)
     open_ledger = _open(ledger)
     intents: list[Intent] = []
@@ -810,7 +819,7 @@ def decide(
     # agent that nothing else can stop, and its cost counts against the ceiling
     # until something does. DISPATCH and UNBLOCK must not act on a closed row,
     # so the filter cannot stay one blanket call shared by all three phases.
-    intents += _reap(ledger, policy, agents, observations, now, dict(prev.dispatched))
+    intents += _reap(ledger, policy, agents, observations, now, dict(prev.dispatched), frozen)
     intents += _adopt(open_ledger, policy, now)
     intents += _unblock(open_ledger, ledger)
     intents += _unroutable(open_ledger, policy)

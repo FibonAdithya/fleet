@@ -103,9 +103,16 @@ def do_plan(cfg, gh, now: datetime, login: str | None = None) -> list[str]:
     policy = policy_module.load(cfg)
     # `login` as the daemon passes it: without it no row is the owner's, and
     # an Adopt the next tick makes would never show here.
-    tasks = read_ledger(gh, policy.area_names, login=login)
-    intents, _ = decide(FleetState(), tasks, policy, [], now)
-    lines: list[str] = []
+    # A row that cannot be read is skipped and named, as the daemon does
+    # (fleet#4), so the preview stays the answer the next real tick gives.
+    skipped: dict[int, str] = {}
+
+    def _skip(number: int, exc: Exception) -> None:
+        skipped[number] = str(exc)
+
+    tasks = read_ledger(gh, policy.area_names, login=login, on_bad_row=_skip)
+    intents, _ = decide(FleetState(), tasks, policy, [], now, frozen=frozenset(skipped))
+    lines: list[str] = [f"skipped #{n}: {why}" for n, why in sorted(skipped.items())]
     if any(task.state == "claimed" for task in tasks):
         lines.append(NO_AGENTS_CAVEAT)
     lines += [render_intent(intent) for intent in intents]

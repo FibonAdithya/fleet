@@ -232,3 +232,16 @@ def test_the_plan_previews_an_adoption_with_the_owners_login(policy_cfg, monkeyp
     result = CliRunner().invoke(main, ["plan"])
     assert result.exit_code == 0, result.output
     assert f"Adopt({number})" in result.output
+
+
+def test_the_plan_skips_an_unreadable_row_as_the_daemon_does(policy_cfg):
+    """The runbook promises the preview is the answer the next real tick would
+    give. The daemon skips a row it cannot read and keeps going (fleet#4), so
+    the plan must too: name the skipped row and still show the healthy one."""
+    client = FakeGh()
+    client.create_issue("bad", "b", ["fleet:claimed", "fleet:ready", "area:eval", "class:patch"])
+    client.create_issue("good", "b", READY)
+    lines = do_plan(policy_cfg, ReadOnlyGh(client), T0)
+    skipped = [line for line in lines if line.startswith("skipped #1: ")]
+    assert len(skipped) == 1 and "more than one state label" in skipped[0]
+    assert "Dispatch(2, implementer, 1)" in lines

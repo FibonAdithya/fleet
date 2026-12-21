@@ -790,3 +790,16 @@ def test_an_unreadable_row_keeps_its_working_agent(cfg, tmp_path):
     assert [a.task for a in herdr.agents()] == [bad]
     assert bad in herdr.worktrees
     assert bad not in _logged_tasks(tmp_path)
+
+
+def test_an_unreadable_row_with_a_costed_agent_keeps_spend_and_log_in_step(cfg, tmp_path):
+    """Invariant: `spent_usd` is rebuilt from the run log. A finished agent on
+    an unreadable row has a cost; if decide charged it while the daemon dropped
+    the intent that carries it, the live total and the log would disagree."""
+    daemon, gh, herdr = _daemon(cfg, tmp_path)
+    bad = gh.create_issue("Broken", "b", TWO_STATES)
+    herdr.create_worktree(bad, "broken", "integration")
+    herdr.add_agent(task=bad, status="done", change_seq=1, cost_usd=1.5)
+    daemon.tick(T0)
+    assert daemon.state.spent_usd == spent_from_log(tmp_path / "run.jsonl", run_id="r1")
+    assert [a.task for a in herdr.agents()] == [bad]

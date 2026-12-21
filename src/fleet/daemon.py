@@ -189,15 +189,16 @@ class Daemon:
         # would be armed by data one tick stale -- including the tick that
         # lifts it.
         unpriced = sorted(self.executor.unpriced())
-        intents, state = decide(self.state, ledger, self.policy, agents, now)
-        if skipped:
-            # A skipped row is absent from the ledger decide saw, not gone from
-            # GitHub. decide's orphan pass retires any agent whose task has no
-            # live row, so unfiltered a working agent on that row would be
-            # stopped and its worktree removed because its labels could not be
-            # read. Dropped here, the same way a drain drops starts, because
-            # decide is pure and was never told the row exists.
-            intents = [i for i in intents if getattr(i, "task", None) not in skipped]
+        # A skipped row is absent from the ledger decide sees, not gone from
+        # GitHub. decide's orphan pass retires any agent whose task has no live
+        # row, so we tell it which rows were skipped: unfrozen, a working agent
+        # on that row would be stopped and its worktree removed because its
+        # labels could not be read. decide, not a filter here, because decide
+        # also charges the intents it emits, and dropping a charged intent
+        # afterwards would leave `spent_usd` ahead of the run log.
+        intents, state = decide(
+            self.state, ledger, self.policy, agents, now, frozen=frozenset(skipped)
+        )
 
         if unpriced:
             # Drain, do not kill. Dropping the starts stops new spend; the reap
