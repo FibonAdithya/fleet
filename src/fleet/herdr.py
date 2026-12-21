@@ -95,6 +95,26 @@ AGENT_ABSENT_CODES = frozenset({"agent_not_found"})
 #: most a hung call may cost, and that is the trade being made.
 SUBPROCESS_TIMEOUT_SECONDS = 120
 
+#: How long `start_agent` waits, in milliseconds, for a new agent to block
+#: before deciding it did not. Measured on tig-adi 2026-12-21: in an untrusted
+#: repo `herdr agent wait --until blocked` returned 0.82 s after `agent start`.
+SETTLE_MS = 5000
+
+#: The longest settle time `RealHerdr` accepts: half the subprocess timeout,
+#: so the `wait` call ends on herdr's own timeout and not on ours.
+SETTLE_MS_MAX = SUBPROCESS_TIMEOUT_SECONDS * 1000 // 2
+
+#: Text that means claude is showing a dialog, which a prompt's Enter would
+#: answer with its default. Claude Code UI text, measured on 2.1.280 in the
+#: trust dialog (`enter to confirm · esc to cancel`) and in a one-time model
+#: dialog (`enter to confirm · esc to close`); it may change in a later
+#: release. The one-time dialog leaves herdr's status at `idle`, so the screen
+#: is the only place it shows.
+DIALOG_MARKERS = ("enter to confirm",)
+
+#: How many screen lines `read_screen` asks for.
+SCREEN_LINES = 40
+
 
 def error_code(stderr: str) -> str | None:
     """herdr's `{"error":{"code":...}}` out of a stderr buffer, or None.
@@ -366,6 +386,7 @@ class Herdr(Protocol):
     def remove_worktree(self, task: int) -> None: ...
     def start_agent(self, task: int, role: str, prompt: str) -> None: ...
     def stop_agent(self, task: int) -> None: ...
+    def read_screen(self, task: int) -> str: ...
 
 
 class FakeHerdr:
@@ -393,6 +414,8 @@ class FakeHerdr:
         #: price", which is what an in-memory herdr with no transcripts can
         #: honestly say -- a fake that invented one would drain every test.
         self.unpriced_models: set[str] = set()
+        #: Seeded by a test: what `read_screen` returns for a task.
+        self.screens: dict[int, str] = {}
 
     def add_agent(self, task: int, status: str, change_seq: int, cost_usd: float = 0.0) -> None:
         if status not in ("working", "done", "dirty"):
@@ -457,6 +480,15 @@ class FakeHerdr:
         self._agents.pop(task)
         self.stopped.append(task)
 
+    def read_screen(self, task: int) -> str:
+        # `RealHerdr.read_screen` falls back from the agent to the task's pane,
+        # and a task with no workspace has neither, so herdr answers
+        # `agent_not_found`. Returning "" here instead would hide the read
+        # failure path in `HerdrExecutor._stop` from every offline test.
+        if task not in self.worktrees:
+            raise HerdrError(f"agent fleet-{task} not found", code="agent_not_found")
+        return self.screens.get(task, "")
+
 
 class RealHerdr:
     """Shells out to `herdr` and `git`. Never used in the offline suite.
@@ -489,7 +521,19 @@ class RealHerdr:
         agents: dict[str, AgentSpec] | None = None,
         routing: dict[str, tuple[str, str]] | None = None,
         sessions_dir: Path | None = None,
+        settle_ms: int = SETTLE_MS,
     ) -> None:
+        # `agent wait` runs under SUBPROCESS_TIMEOUT_SECONDS like every other
+        # call. A settle time near that bound is killed by the subprocess
+        # timeout first, which carries no code, so every start would fail. Zero
+        # is refused too, because it is not a wait.
+        if not 0 < settle_ms <= SETTLE_MS_MAX:
+            raise ValueError(
+                f"settle_ms={settle_ms} must be above 0 and at most {SETTLE_MS_MAX}, "
+                f"half of SUBPROCESS_TIMEOUT_SECONDS"
+            )
+        #: Milliseconds `start_agent` waits for a new agent to block.
+        self.settle_ms = settle_ms
         self.root = Path(worktree_root)
         self.projects_dir = Path(projects_dir)
         #: codex's transcript root, `~/.codex/sessions` by convention. `None`
@@ -841,6 +885,20 @@ class RealHerdr:
     # -- agents -------------------------------------------------------------
 
     def start_agent(self, task: int, role: str, prompt: str) -> None:
+        """Start the agent in the task's pane and send it its one prompt.
+
+        Between the start and the prompt we wait up to `settle_ms` for the
+        agent to block, and then read its screen. `agent prompt` types the text
+        and presses Enter, and Enter answers whatever dialog claude is showing
+        with its default: at the trust dialog that is "No, exit", and at a
+        one-time settings dialog it applies the setting. So when the agent
+        blocked, or its screen shows a dialog, we raise `HerdrError` with the
+        screen in the message and send nothing. We never send keys to answer
+        the dialog, because each answer is the operator's decision.
+
+        The wait blocks the tick for up to `settle_ms` per start, since a
+        clean start never blocks and so always runs the wait out.
+        """
         # Checked first, before any herdr call at all: a role the policy layer
         # never routed has no kind and no model to attribute a transcript to.
         # Starting it anyway -- on some default kind -- would produce a running
@@ -900,10 +958,83 @@ class RealHerdr:
         extra = [*spec.args, spec.model_flag, model]
         start += ["--", *extra]
         self._run(*start)
+        self._refuse_a_dialog(task)
         # After the start, never before: `agent start` needs a pane sitting at
         # an interactive shell prompt, and `agent prompt` needs an agent herdr
         # has already detected. Reversed, the prompt is typed into a shell.
         self._run("herdr", "agent", "prompt", f"fleet-{task}", prompt)
+
+    def _refuse_a_dialog(self, task: int) -> None:
+        """Raise when the new agent is waiting in a dialog.
+
+        `wait --until blocked` answers rc 0 when the agent blocks. When it does
+        not block within the timeout herdr exits 1 with code `timeout`
+        (measured on tig-adi 2026-12-21), which is the ordinary clean start.
+        Any other failure, including `_subprocess`'s own timeout, which has no
+        code, says nothing about the agent, so it propagates.
+        """
+        name = f"fleet-{task}"
+        try:
+            self._run(
+                "herdr",
+                "agent",
+                "wait",
+                name,
+                "--until",
+                "blocked",
+                "--timeout",
+                str(self.settle_ms),
+            )
+        except HerdrError as exc:
+            if exc.code != "timeout":
+                raise
+            blocked = False
+        else:
+            blocked = True
+        screen = self._run(
+            "herdr", "agent", "read", name, "--source", "recent", "--lines", str(SCREEN_LINES)
+        )
+        if blocked or any(marker in screen for marker in DIALOG_MARKERS):
+            last = "\n".join(screen.splitlines()[-SCREEN_LINES:])
+            raise HerdrError(
+                f"agent {name} is waiting in a dialog, so no prompt was sent "
+                f"({'herdr reported it blocked' if blocked else 'its screen shows one'}); "
+                f"a prompt's Enter would answer it with its default. Answer it by hand once "
+                f"(docs/runbook.md#claude-dialogs-on-the-box). Last screen:\n{last}"
+            )
+
+    def read_screen(self, task: int) -> str:
+        """The last `SCREEN_LINES` lines of the task's agent, or of its pane.
+
+        The pane is the fallback because an agent that has exited is no longer
+        a registered agent, and `agent read` then answers `agent_not_found`;
+        the pane still holds what it last showed. A task with no workspace has
+        no pane either, and then the `agent_not_found` is what propagates, the
+        same code `FakeHerdr.read_screen` raises for it.
+        """
+        try:
+            return self._run(
+                "herdr",
+                "agent",
+                "read",
+                f"fleet-{task}",
+                "--source",
+                "recent",
+                "--lines",
+                str(SCREEN_LINES),
+            )
+        except HerdrError as exc:
+            if exc.code not in AGENT_ABSENT_CODES:
+                raise
+            absent = exc
+        pane = self.panes.get(task)
+        if pane is None:
+            if (self.workspaces.get(task) or self._workspace_of(task)) is None:
+                raise absent
+            pane = self._pane_of(task)
+        return self._run(
+            "herdr", "pane", "read", pane, "--source", "recent", "--lines", str(SCREEN_LINES)
+        )
 
     def _pane_of(self, task: int) -> str:
         """`herdr pane list --workspace <ID>`. There is no `--cwd` on `pane

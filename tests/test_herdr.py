@@ -7,7 +7,15 @@ from pathlib import Path
 import pytest
 
 from fleet.cost import ClaudeProvider, UnpricedModel
-from fleet.herdr import STATUS, FakeHerdr, HerdrError, error_code, parse_snapshot, task_of
+from fleet.herdr import (
+    DIALOG_MARKERS,
+    STATUS,
+    FakeHerdr,
+    HerdrError,
+    error_code,
+    parse_snapshot,
+    task_of,
+)
 from fleet.model import MULTIPLE_MODELS, AgentSpec, AgentState
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/herdr/snapshot-fleet.json"
@@ -317,6 +325,11 @@ class RecordingRun:
         self.calls.append(args)
         for prefix, reply in self.replies.items():
             if args[: len(prefix)] == prefix:
+                # An exception as a reply is how a test scripts a non-zero
+                # exit: `_subprocess` turns one into a HerdrError, so the fake
+                # `_run` raises the HerdrError directly.
+                if isinstance(reply, BaseException):
+                    raise reply
                 return reply
         return ""
 
@@ -328,12 +341,36 @@ class RecordingRun:
         return " ".join(" ".join(c) for c in self.calls)
 
 
+#: What a claude that came up ready for its prompt shows.
+CLEAN_SCREEN = "Claude Code v2.1.280\n\n> \n  ? for shortcuts"
+
+#: Measured on tig-adi 2026-12-21 in an untrusted repo, where `agent wait
+#: --until blocked` returned rc 0 0.82 s after `agent start`.
+TRUST_SCREEN = (
+    " Trust this repository?\n\n /home/u/TIG/fairvalue\n\n"
+    " ❯ No, exit\n   Yes, I trust this repository\n\n enter to confirm · esc to cancel"
+)
+
+#: Measured on tig-adi 2026-12-21 in a trusted folder: `agent wait` timed
+#: out after 10.03 s and the status stayed `idle`, yet this was on screen.
+ONE_TIME_SCREEN = (
+    " ❯ Apply (all models)\n   Apply (Opus 5.5 only)\n   Keep 1M\n\n"
+    " enter to confirm · esc to close"
+)
+
+
 def _captured_replies():
     return {
         ("herdr", "worktree", "create"): WORKTREE_CREATED.read_text(),
         ("herdr", "pane", "list"): PANE_LIST.read_text(),
         ("herdr", "workspace", "list"): WORKSPACE_LIST.read_text(),
         ("herdr", "worktree", "list"): WORKTREE_LIST_ORPHAN.read_text(),
+        # A clean start: the agent never blocks inside the settle window and
+        # its screen shows no dialog. Measured on tig-adi 2026-12-21: herdr
+        # answers a `wait` that runs out with rc 1 and
+        # `{"error":{"code":"timeout",...}}` on stderr.
+        ("herdr", "agent", "wait"): HerdrError("herdr agent wait failed: timeout", code="timeout"),
+        ("herdr", "agent", "read"): CLEAN_SCREEN,
     }
 
 
@@ -933,6 +970,212 @@ def test_real_start_agent_sends_the_prompt_after_the_agent_is_up(tmp_path):
     assert kinds.index("start") < kinds.index("prompt")
     prompt = run.herdr_calls("herdr", "agent", "prompt")[0]
     assert prompt[3:] == ("fleet-1", "do the thing")
+
+
+# -- an agent sitting in a dialog is never prompted (fleet#3) ----------------
+#
+# `agent prompt` types the text and presses Enter, and Enter answers whatever
+# dialog claude is showing with its default. At a trust dialog that default is
+# "No, exit", so the agent exits 0.4 s after the start and the task never runs.
+
+
+def _started(tmp_path, replies=None):
+    """A worktree for task 1, with `replies` overriding the clean-start ones."""
+    run = RecordingRun({**_captured_replies(), **(replies or {})})
+    herdr = _real(tmp_path, run)
+    herdr.create_worktree(task=1, slug="lid", base="integration")
+    return herdr, run
+
+
+def test_real_start_agent_does_not_prompt_an_agent_that_blocked(tmp_path):
+    """Catches ignoring the wait result: rc 0 from `wait --until blocked` is
+    herdr saying the agent is waiting for input, which at start is a dialog.
+
+    The screen here has no `DIALOG_MARKERS` text (the trust dialog with its
+    footer cut off), so the wait result is the only thing that can stop the
+    prompt, and a start that ignored it would send it."""
+    screen = TRUST_SCREEN.rsplit("\n", 1)[0]
+    assert not any(marker in screen for marker in DIALOG_MARKERS)
+    herdr, run = _started(
+        tmp_path,
+        {("herdr", "agent", "wait"): "", ("herdr", "agent", "read"): screen},
+    )
+    with pytest.raises(HerdrError, match="dialog") as caught:
+        herdr.start_agent(task=1, role="implementer", prompt="do the thing")
+    assert "Trust this repository?" in str(caught.value)
+    assert not run.herdr_calls("herdr", "agent", "prompt")
+    assert not run.herdr_calls("herdr", "agent", "send-keys")
+
+
+def test_real_start_agent_does_not_prompt_an_idle_agent_showing_a_dialog(tmp_path):
+    """Catches dropping the screen check: the one-time model dialog leaves
+    herdr's status at `idle`, so the wait times out and only the screen shows
+    that a prompt's Enter would apply a setting."""
+    herdr, run = _started(tmp_path, {("herdr", "agent", "read"): ONE_TIME_SCREEN})
+    with pytest.raises(HerdrError, match="dialog") as caught:
+        herdr.start_agent(task=1, role="implementer", prompt="do the thing")
+    assert "Apply (all models)" in str(caught.value)
+    assert not run.herdr_calls("herdr", "agent", "prompt")
+    assert not run.herdr_calls("herdr", "agent", "send-keys")
+
+
+def test_real_start_agent_prompts_once_after_waiting_and_reading(tmp_path):
+    """Catches prompting before the checks, or not prompting at all."""
+    herdr, run = _started(tmp_path)
+    herdr.start_agent(task=1, role="implementer", prompt="do the thing")
+    kinds = [c[2] for c in run.herdr_calls("herdr", "agent")]
+    assert kinds.count("prompt") == 1
+    assert kinds.index("start") < kinds.index("wait") < kinds.index("read") < kinds.index("prompt")
+    assert run.herdr_calls("herdr", "agent", "wait")[0] == (
+        "herdr",
+        "agent",
+        "wait",
+        "fleet-1",
+        "--until",
+        "blocked",
+        "--timeout",
+        "5000",
+    )
+    assert run.herdr_calls("herdr", "agent", "read")[0] == (
+        "herdr",
+        "agent",
+        "read",
+        "fleet-1",
+        "--source",
+        "recent",
+        "--lines",
+        "40",
+    )
+
+
+def test_real_start_agent_settle_time_is_a_constructor_parameter(tmp_path):
+    """Catches a hardcoded `--timeout`."""
+    from fleet.herdr import RealHerdr
+
+    run = RecordingRun(_captured_replies())
+    herdr = RealHerdr(
+        worktree_root=tmp_path / "worktrees",
+        projects_dir=tmp_path / "projects",
+        prices={},
+        repo_root=tmp_path / "repo",
+        agents=_DEFAULT_AGENTS,
+        routing=_DEFAULT_ROUTING,
+        settle_ms=1234,
+    )
+    herdr._run = run
+    herdr.create_worktree(task=1, slug="lid", base="integration")
+    herdr.start_agent(task=1, role="implementer", prompt="x")
+    wait = run.herdr_calls("herdr", "agent", "wait")[0]
+    assert wait[wait.index("--timeout") + 1] == "1234"
+
+
+@pytest.mark.parametrize("settle_ms", [0, 60_001, 120_000])
+def test_a_settle_time_the_subprocess_timeout_would_cut_short_is_refused(tmp_path, settle_ms):
+    """Catches dropping the bound. `wait` runs under SUBPROCESS_TIMEOUT_SECONDS
+    like every other call; a settle time near it is killed by the subprocess
+    timeout instead, which carries no code and so fails every start."""
+    from fleet.herdr import RealHerdr
+
+    with pytest.raises(ValueError, match="settle_ms"):
+        RealHerdr(
+            worktree_root=tmp_path / "worktrees",
+            projects_dir=tmp_path / "projects",
+            prices={},
+            repo_root=tmp_path / "repo",
+            settle_ms=settle_ms,
+        )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        HerdrError("herdr agent wait failed: gone", code="agent_not_found"),
+        # `_subprocess`'s own TimeoutExpired: no code at all.
+        HerdrError("herdr agent wait fleet-1 timed out after 120s"),
+    ],
+    ids=["agent_not_found", "no_code"],
+)
+def test_real_start_agent_raises_when_the_wait_fails_for_another_reason(tmp_path, error):
+    """Catches treating every wait error as "not blocked". Only herdr's own
+    `timeout` code means the agent stayed unblocked for the settle window."""
+    herdr, run = _started(tmp_path, {("herdr", "agent", "wait"): error})
+    with pytest.raises(HerdrError) as caught:
+        herdr.start_agent(task=1, role="implementer", prompt="do the thing")
+    assert caught.value is error
+    assert not run.herdr_calls("herdr", "agent", "prompt")
+
+
+def test_real_read_screen_reads_the_agent(tmp_path):
+    herdr, run = _started(tmp_path)
+    assert herdr.read_screen(1) == CLEAN_SCREEN
+    assert run.herdr_calls("herdr", "agent", "read")[-1] == (
+        "herdr",
+        "agent",
+        "read",
+        "fleet-1",
+        "--source",
+        "recent",
+        "--lines",
+        "40",
+    )
+
+
+def test_real_read_screen_falls_back_to_the_pane_when_the_agent_is_gone(tmp_path):
+    """Catches a read that gives up when the agent has exited, which is the
+    case the saved screen exists for: a claude that answered its own trust
+    dialog with "No, exit" is no longer a registered agent."""
+    herdr, run = _started(
+        tmp_path,
+        {
+            ("herdr", "agent", "read"): HerdrError("gone", code="agent_not_found"),
+            ("herdr", "pane", "read"): "Claude Code didn't start",
+        },
+    )
+    assert herdr.read_screen(1) == "Claude Code didn't start"
+    assert run.herdr_calls("herdr", "pane", "read")[-1] == (
+        "herdr",
+        "pane",
+        "read",
+        CAPTURE_PANE,
+        "--source",
+        "recent",
+        "--lines",
+        "40",
+    )
+
+
+def test_real_read_screen_of_a_task_with_no_workspace_answers_agent_not_found(tmp_path):
+    """Catches the real client raising a code-less `no herdr workspace` where
+    the fake raises `agent_not_found`. The executor suppresses only the latter,
+    so offline tests would never see the extra failure line the box produces
+    when an agent and its workspace are both gone."""
+    run = RecordingRun(
+        {
+            **_captured_replies(),
+            ("herdr", "agent", "read"): HerdrError("gone", code="agent_not_found"),
+        }
+    )
+    herdr = _real(tmp_path, run)
+    with pytest.raises(HerdrError) as caught:
+        herdr.read_screen(1)
+    assert caught.value.code == "agent_not_found"
+    assert not run.herdr_calls("herdr", "pane", "read")
+
+
+def test_the_fake_reads_a_scripted_screen(tmp_path):
+    fake = FakeHerdr(tmp_path)
+    fake.create_worktree(task=1, slug="lid", base="integration")
+    fake.screens[1] = "last screen"
+    assert fake.read_screen(1) == "last screen"
+
+
+def test_the_fake_refuses_to_read_the_screen_of_a_task_with_no_workspace(tmp_path):
+    """Catches a fake that answers "" for anything, which would hide the read
+    failure path in `HerdrExecutor._stop` from every offline test."""
+    fake = FakeHerdr(tmp_path)
+    with pytest.raises(HerdrError) as caught:
+        fake.read_screen(1)
+    assert caught.value.code == "agent_not_found"
 
 
 def test_real_stop_agent_uses_a_key_name_herdr_accepts(tmp_path):

@@ -128,6 +128,38 @@ indistinguishable from ledger drift, so the `Release(N, no_agent, 2)` printed
 for it is an artefact of the preview rather than a recommendation. Against an
 idle backlog the output is exactly the dispatches the allocator would make.
 
+## Claude dialogs on the box
+
+fleet sends each agent its prompt with `herdr agent prompt`, which types the
+text and presses Enter. If Claude is showing a dialog at that moment, the Enter
+answers it with its default, so `RealHerdr.start_agent` waits up to
+`settle_ms` (5 s) after the start, reads the screen, and refuses to send the
+prompt when the agent blocked or the screen shows a dialog. The start is then
+recorded as a failure in `fleet status`, with the screen text, and in the same
+tick fleet stops the agent, which is still sitting in the dialog, and removes
+its worktree. The next tick sees the claimed task with no agent and releases
+it, which uses one attempt, so a box that refuses every start sends the task to
+a human at the attempt cap. fleet never answers a dialog itself.
+
+Whenever fleet stops an agent and removes its worktree, it first saves the
+agent's last screen under `<run log dir>/screens/<task>-<UTC time>.txt`, so an
+operator can find the screen of an agent that exited for a reason fleet did
+not see. The save is logged, not listed in `fleet status`; only a save that
+fails is. The directory keeps the newest 512 screens
+(`src/fleet/herdr_executor.py::SCREENS_KEEP`) and deletes older ones.
+
+Before a night, on the box, once per target repo:
+
+- Trust the target repo's main checkout in Claude Code. Claude asks per
+  repository, not per worktree, so every fleet worktree of an untrusted repo
+  shows `Trust this repository?`, whose default is "No, exit". Run `claude` in
+  the main checkout (for example `cd ~/TIG/fairvalue && claude`) and answer
+  Yes.
+- Dismiss any one-time Claude dialog by hand, such as the model settings
+  dialog that ends `enter to confirm · esc to close`. Start `claude` in the
+  main checkout; if a dialog appears, answer it, and repeat until Claude opens
+  at its prompt.
+
 ## Running the daemon
 
     cd ~/TIG/fleet-fixture && fleet run
