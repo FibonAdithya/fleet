@@ -248,8 +248,9 @@ def _start_failures(ledger: list[Task], policy: Policy, failed: dict[int, int]) 
                     reason="start_failed",
                     detail=(
                         f"{count} starts in a row produced no agent. "
-                        "`fleet status` lists the start failures; "
-                        "the run log has each attempt."
+                        "`fleet status` lists any start error fleet recorded; "
+                        "an agent that started and then exited records none. "
+                        "The run log has each attempt."
                     ),
                 )
             )
