@@ -128,9 +128,12 @@ class Observation:
 class FleetState:
     """The fold's carried memory. Derived and disposable: task state lives in
     labels and ownership lives in the assignee, both on GitHub. Losing this
-    costs one thing -- idle timers restart, so a stall in progress is noticed up
-    to stall_minutes late. That is the whole cost of a daemon restart, which is
-    what keeps parent §9's promise true rather than aspirational."""
+    costs only bounded repeats, each named at its field below: idle timers
+    restart, so a stall in progress is noticed up to stall_minutes late; one
+    extra continuation per live task; at most one duplicate charge per stuck
+    agent; and up to `max_attempts` more failed starts per task. None of them
+    grows with how long the fleet has run, which is what keeps parent §9's
+    promise true rather than aspirational."""
 
     seen: tuple[tuple[int, Observation], ...] = ()
     spent_usd: float = 0.0
