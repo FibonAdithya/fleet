@@ -34,8 +34,23 @@ def head_sha(root: Path) -> str:
     return _git(root, "rev-parse", "--short=7", "HEAD")
 
 
+def _has_ref(root: Path, ref: str) -> bool:
+    try:
+        _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    except RuntimeError:
+        return False
+    return True
+
+
 def merge_base_sha(root: Path, base: str) -> str:
-    return _git(root, "rev-parse", "--short=7", _git(root, "merge-base", "HEAD", base))
+    """Where HEAD left the integration branch. Every worktree is cut from a
+    freshly fetched `origin/<base>` (the fresh-base rule in herdr.py), and
+    nothing in fleet moves a local `<base>`, so the remote-tracking ref is the
+    one compared against. A checkout cloned from the remote has no local
+    branch at all (FibonAdithya/fleet#10). The local branch is used only when
+    there is no `origin/<base>`, as in a fixture repo with no remote."""
+    ref = f"origin/{base}" if _has_ref(root, f"origin/{base}") else base
+    return _git(root, "rev-parse", "--short=7", _git(root, "merge-base", "HEAD", ref))
 
 
 def branch_name(root: Path, *, allow_detached: bool = False) -> str:

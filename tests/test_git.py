@@ -37,6 +37,40 @@ def test_merge_base_is_resolved_against_the_integration_branch(repo):
     assert fleet_git.merge_base_sha(repo, "integration") == fleet_git.head_sha(repo)
 
 
+def _commit(root, name: str) -> str:
+    (root / f"{name}.txt").write_text(name + "\n")
+    git(root, "add", f"{name}.txt")
+    git(root, "commit", "-m", name)
+    return fleet_git.head_sha(root)
+
+
+def test_merge_base_uses_origin_when_there_is_no_local_integration(repo):
+    """A checkout cloned from the remote has `origin/integration` and no local
+    branch, and every worktree is cut from `origin/<base>` (the fresh-base
+    rule), so that is the base a packet records. Before, `fleet handoff` and
+    `fleet escalate` failed with "Not a valid object name integration"
+    (FibonAdithya/fleet#10), leaving the agent no way to hand off or reach a
+    human."""
+    git(repo, "update-ref", "refs/remotes/origin/integration", "HEAD")
+    git(repo, "branch", "-D", "integration")
+    base = fleet_git.head_sha(repo)
+    _commit(repo, "work")
+    assert fleet_git.merge_base_sha(repo, "integration") == base
+
+
+def test_merge_base_prefers_origin_over_a_stale_local_integration(repo):
+    """A local `integration` is not kept current -- nothing in fleet moves it --
+    while the worktree was cut from a fresh `origin/integration`. The base is
+    where the branch left origin, not the older commit the local branch
+    still points at."""
+    stale = fleet_git.head_sha(repo)
+    fresh = _commit(repo, "merged-upstream")
+    git(repo, "update-ref", "refs/remotes/origin/integration", "HEAD")
+    _commit(repo, "work")
+    assert stale != fresh
+    assert fleet_git.merge_base_sha(repo, "integration") == fresh
+
+
 def test_a_hung_git_call_times_out(repo, monkeypatch):
     """`_git` shells out with no bound. `merge_base_sha` runs on every handoff,
     and a git that never returns -- an index lock held by a crashed process, a
