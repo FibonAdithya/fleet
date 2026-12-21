@@ -126,9 +126,16 @@ text and presses Enter. If Claude is showing a dialog at that moment, the Enter
 answers it with its default, so `RealHerdr.start_agent` waits up to
 `settle_ms` (5 s) after the start, reads the screen, and refuses to send the
 prompt when the agent blocked or the screen shows a dialog. The start is then
-recorded as a failure in `fleet status`, with the screen text, and the agent's
-last screen is saved under `<run log dir>/screens/` when it is stopped. fleet
-never answers a dialog itself.
+recorded as a failure in `fleet status`, with the screen text. On the next
+tick the agent, still sitting in the dialog, reads as dirty, so the task is
+failed and the agent and its worktree are removed. fleet never answers a dialog
+itself.
+
+Whenever fleet stops an agent and removes its worktree, it first saves the
+agent's last screen under `<run log dir>/screens/<task>-<UTC time>.txt` and adds
+a `saved the last screen to ...` line to the same failures list. That line is a
+record, not an error: it is there so an operator can find the screen of an
+agent that exited for a reason fleet did not see.
 
 Before a night, on the box, once per target repo:
 
