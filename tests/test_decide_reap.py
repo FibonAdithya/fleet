@@ -379,7 +379,14 @@ def test_state_is_derived_and_carries_no_authority():
     """FleetState holds observations and spend, nothing else. Anything that
     looks like task state or ownership belongs in the ledger."""
     _, state = decide(FleetState(), [claimed()], POLICY, [], T0)
-    assert set(vars(state)) == {"seen", "spent_usd", "dispatched", "charged"}
+    assert set(vars(state)) == {
+        "seen",
+        "spent_usd",
+        "dispatched",
+        "charged",
+        "started",
+        "failed_starts",
+    }
 
 
 def test_a_finished_agent_on_a_reviewing_task_is_retired():
@@ -1238,3 +1245,122 @@ def test_a_held_agent_the_stall_timer_releases_is_charged():
     intents, state = decide(FleetState(seen=((1, seen),)), [claimed()], POLICY, [held], T0)
     assert Release(task=1, reason="stalled", attempt=2) in intents
     assert state.spent_usd == 18.0
+
+
+# ------------------------------------------------- starts that produce no agent
+#
+# fleet#2: a start that fails every tick (HerdrExecutor._begin records the
+# error and starts nothing) was released with its attempt held at the cap, so
+# the task was dispatched again, and again -- 63 times for one task in one night.
+
+
+def relabel(tasks, intents):
+    """The ledger the next tick reads: what expand() does to the labels."""
+    out = []
+    for task in tasks:
+        for intent in intents:
+            if getattr(intent, "task", None) != task.number:
+                continue
+            if isinstance(intent, Dispatch):
+                task = dataclasses.replace(task, state="claimed", attempts=intent.attempt)
+            elif isinstance(intent, Release):
+                task = dataclasses.replace(task, state="ready", attempts=intent.attempt)
+            elif isinstance(intent, Escalate):
+                task = dataclasses.replace(task, state="human")
+        out.append(task)
+    return out
+
+
+def ready_task(number=1):
+    return claimed(number=number, attempts=0, state="ready")
+
+
+def start_failed(intents, task=1):
+    return [i for i in only(intents, Escalate) if i.task == task and i.reason == "start_failed"]
+
+
+def test_a_dispatch_that_never_produces_an_agent_escalates_at_the_attempt_cap():
+    """Dispatch -> no agent -> Release -> Dispatch -> no agent, ... fed tick by
+    tick. After `max_attempts` starts with no agent the task goes to a human.
+    Catches deleting the escalate branch (Release forever, as on the night of
+    2026-12-20) and resetting the count on Release, under which no task's count
+    ever passes 1, because every cycle goes through Release."""
+    policy = dataclasses.replace(POLICY, max_attempts=3)
+    state, tasks, now = FleetState(), [ready_task()], T0
+    for start in range(1, policy.max_attempts + 1):
+        intents, state = decide(state, tasks, policy, [], now)
+        assert only(intents, Dispatch) and only(intents, Dispatch)[0].task == 1, start
+        tasks, now = relabel(tasks, intents), now + timedelta(minutes=1)
+        intents, state = decide(state, tasks, policy, [], now)
+        if start < policy.max_attempts:
+            assert only(intents, Release) == [
+                Release(task=1, reason="no_agent", attempt=min(start + 1, 3))
+            ], start
+            assert start_failed(intents) == [], start
+        else:
+            assert len(start_failed(intents)) == 1
+            assert only(intents, Release) == []
+            assert only(intents, Dispatch) == []
+        tasks, now = relabel(tasks, intents), now + timedelta(minutes=1)
+    assert tasks[0].state == "human"
+    detail = start_failed(intents)[0].detail
+    assert detail.startswith("3 starts in a row")
+    assert "fleet status" in detail and "run log" in detail
+
+
+def test_one_failed_start_does_not_escalate_and_the_second_does():
+    """The boundary at `max_attempts = 2`. Catches `>` for `>=` (no escalation
+    at the second miss) and the reverse off-by-one (escalation at the first)."""
+    assert POLICY.max_attempts == 2
+    intents, state = decide(FleetState(), [ready_task()], POLICY, [], T0)
+    tasks = relabel([ready_task()], intents)
+    intents, state = decide(state, tasks, POLICY, [], T0)
+    assert start_failed(intents) == []
+    assert only(intents, Release) == [Release(task=1, reason="no_agent", attempt=2)]
+    tasks = relabel(tasks, intents)
+    intents, state = decide(state, tasks, POLICY, [], T0)
+    assert only(intents, Dispatch) == [
+        Dispatch(task=1, role="implementer", base="integration", attempt=2)
+    ]
+    tasks = relabel(tasks, intents)
+    intents, state = decide(state, tasks, POLICY, [], T0)
+    assert len(start_failed(intents)) == 1
+    assert only(intents, Release) == []
+
+
+def test_an_agent_that_appears_resets_the_failed_start_count():
+    """One failed start, then a start that works: a later single miss is one
+    failed start, not two. Catches a count that is never reset."""
+    state, tasks = FleetState(), [ready_task()]
+    intents, state = decide(state, tasks, POLICY, [], T0)  # Dispatch
+    tasks = relabel(tasks, intents)
+    intents, state = decide(state, tasks, POLICY, [], T0)  # no agent: 1 failed start
+    assert only(intents, Release) == [Release(task=1, reason="no_agent", attempt=2)]
+    tasks = relabel(tasks, intents)
+    intents, state = decide(state, tasks, POLICY, [], T0)  # Dispatch again
+    tasks = relabel(tasks, intents)
+    working = [AgentState(task=1, status="working", change_seq=1)]
+    intents, state = decide(state, tasks, POLICY, working, T0)  # it started
+    assert intents == []
+    # The agent vanishes. This tick did not start it, so it is drift, not a
+    # failed start: released as before.
+    intents, state = decide(state, tasks, POLICY, [], T0)
+    assert only(intents, Release) == [Release(task=1, reason="no_agent", attempt=2)]
+    tasks = relabel(tasks, intents)
+    intents, state = decide(state, tasks, POLICY, [], T0)  # Dispatch
+    assert only(intents, Dispatch)
+    tasks = relabel(tasks, intents)
+    intents, state = decide(state, tasks, POLICY, [], T0)  # one miss since the reset
+    assert start_failed(intents) == []
+    assert only(intents, Release) == [Release(task=1, reason="no_agent", attempt=2)]
+
+
+def test_an_agentless_claimed_task_this_run_did_not_start_is_released_not_escalated():
+    """After a daemon restart FleetState is empty, so a claimed row with no
+    agent is drift and is released, every tick it is seen, however many ticks
+    that is. Catches escalating any agentless claimed task, and counting every
+    agentless tick rather than only the ticks after this run started the task."""
+    state, task = FleetState(), claimed(attempts=2)
+    for tick in range(POLICY.max_attempts + 2):
+        intents, state = decide(state, [task], POLICY, [], T0 + timedelta(minutes=tick))
+        assert intents == [Release(task=1, reason="no_agent", attempt=2)], tick

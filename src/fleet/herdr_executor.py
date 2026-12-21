@@ -294,13 +294,18 @@ class HerdrExecutor:
         Same reason the stop is: the batch is one whole tick's effects, and one
         task that cannot start is not worth every other task's.
 
-        It does not hide the broken task either. The `SetLabels` that precedes
-        this in the same batch has already moved it to claimed, so the next
-        tick's REAP sees a claimed row with no agent, emits `Release(no_agent)`
-        and burns an attempt -- escalating to a human at `max_attempts`. That is
-        a self-limiting loop with a counter. Raising here has none: the checkout
-        that made the create fail is still there next tick, and the tick dies at
-        the same task forever, dropping every later effect in it.
+        It does not hide the broken task either. The next tick's snapshot has
+        no agent for a task this run started, and decide counts that as a
+        failed start (`FleetState.failed_starts`). Below the cap a dispatched
+        task, already moved to claimed by the `SetLabels` that precedes this in
+        the batch, is released with its attempt held at the cap and dispatched
+        again, and a continued task is continued again. Once `max_attempts`
+        starts in a row produce no agent, decide escalates the task with
+        `start_failed` (fleet#2); a Release alone does not escalate, because the
+        drift release holds the attempt at the cap rather than spending one.
+        That is a self-limiting loop with a counter. Raising here has none: the
+        checkout that made the create fail is still there next tick, and the
+        tick dies at the same task forever, dropping every later effect in it.
 
         `HerdrError` only, so a missing role prompt (FileNotFoundError) still
         raises. That is a policy error identical for every task, and burning

@@ -2,8 +2,10 @@
 
 Holds no authoritative state. Task state lives in labels, ownership in the
 assignee, and the night's spend is rebuilt from the run log -- so a restart costs
-one thing: idle timers start again, and a stall in progress is noticed up to
-stall_minutes late.
+only the bounded repeats listed at `FleetState`: idle timers start again, so a
+stall in progress is noticed up to stall_minutes late, and a few counters start
+from zero. Outside `FleetState`, `_unreadable` also starts empty, so a ledger row
+that is still broken is reported once more.
 
 No clock of its own. `tick` takes `now`, and `run` takes the function that
 produces it, so every test states the time it means instead of sleeping until
@@ -13,6 +15,7 @@ loaded machine, and this is the layer where that temptation lives.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import signal
 import threading
@@ -224,13 +227,29 @@ class Daemon:
             # drain lifts, and is never read while the task has no agent.
             intents = [i for i in intents if not isinstance(i, _HALTED_BY_DRAIN)]
             intents.append(Drain(reason=f"unpriced_model: {'; '.join(unpriced)}"))
+            # `started` is the exception: it names the tasks this tick started,
+            # and every start was just dropped. Kept, the next tick reads each
+            # one as a start that produced no agent, and a drain that lasts
+            # `max_attempts` ticks escalates every waiting REVIEW task for
+            # `start_failed` (fleet#2's counter, `decide._failed_starts`).
+            state = dataclasses.replace(state, started=())
 
         self._log(intents, agents, now)
         self.state = state
         effects: list[Effect] = []
         for intent in intents:
             effects += expand(intent, self.policy)
-        self.executor.apply(effects)
+        try:
+            self.executor.apply(effects)
+        except BaseException:
+            # Same reason as the drain: `started` claims every start in the
+            # batch ran, and a batch that raised may have died before any did
+            # (a re-raised gh label write precedes the StartAgent it guards).
+            # Kept, the next tick counts each as a start that produced no agent.
+            # Cleared, a start that did run and produced nothing goes uncounted
+            # for this one tick -- an undercount by one, not a false escalation.
+            self.state = dataclasses.replace(self.state, started=())
+            raise
 
         self._drain_failures()
         self.snapshot = self._render(ledger, agents, now, intents)
