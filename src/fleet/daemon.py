@@ -13,6 +13,7 @@ loaded machine, and this is the layer where that temptation lives.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import signal
 import threading
@@ -224,6 +225,12 @@ class Daemon:
             # drain lifts, and is never read while the task has no agent.
             intents = [i for i in intents if not isinstance(i, _HALTED_BY_DRAIN)]
             intents.append(Drain(reason=f"unpriced_model: {'; '.join(unpriced)}"))
+            # `started` is the exception: it names the tasks this tick started,
+            # and every start was just dropped. Kept, the next tick reads each
+            # one as a start that produced no agent, and a drain that lasts
+            # `max_attempts` ticks escalates every waiting REVIEW task for
+            # `start_failed` (fleet#2's counter, `decide._failed_starts`).
+            state = dataclasses.replace(state, started=())
 
         self._log(intents, agents, now)
         self.state = state
