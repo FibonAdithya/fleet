@@ -1304,7 +1304,8 @@ def test_a_dispatch_that_never_produces_an_agent_escalates_at_the_attempt_cap():
         tasks, now = relabel(tasks, intents), now + timedelta(minutes=1)
     assert tasks[0].state == "human"
     detail = start_failed(intents)[0].detail
-    assert "3" in detail and "fleet status" in detail and "run log" in detail
+    assert detail.startswith("3 starts in a row")
+    assert "fleet status" in detail and "run log" in detail
 
 
 def test_one_failed_start_does_not_escalate_and_the_second_does():

@@ -239,7 +239,17 @@ class Daemon:
         effects: list[Effect] = []
         for intent in intents:
             effects += expand(intent, self.policy)
-        self.executor.apply(effects)
+        try:
+            self.executor.apply(effects)
+        except BaseException:
+            # Same reason as the drain: `started` claims every start in the
+            # batch ran, and a batch that raised may have died before any did
+            # (a re-raised gh label write precedes the StartAgent it guards).
+            # Kept, the next tick counts each as a start that produced no agent.
+            # Cleared, a start that did run and produced nothing goes uncounted
+            # for this one tick -- an undercount by one, not a false escalation.
+            self.state = dataclasses.replace(self.state, started=())
+            raise
 
         self._drain_failures()
         self.snapshot = self._render(ledger, agents, now, intents)
