@@ -7,7 +7,7 @@ m2-inputs §7 names as inherited debt.
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 
 from fleet import escalation as escalation_module
 from fleet import labels as labels_module
@@ -35,8 +35,15 @@ from fleet.model import Task
 PACKET_STATES = ("claimed", "review", "integrating", "blocked")
 
 
+#: Told about each row `read_ledger` could not read: its issue number and why.
+BadRowHandler = Callable[[int, ledger_module.LedgerError], None]
+
+
 def read_ledger(
-    gh: GhClient, areas: Collection[str] = labels_module.AREAS, login: str | None = None
+    gh: GhClient,
+    areas: Collection[str] = labels_module.AREAS,
+    login: str | None = None,
+    on_bad_row: BadRowHandler | None = None,
 ) -> list[Task]:
     """Every row, open and closed, with packets for the states that carry one.
 
@@ -51,18 +58,36 @@ def read_ledger(
 
     `login` is the account the daemon runs as; it marks the owner's own issues
     (`Task.by_owner`), which is what ADOPT requires. None marks nothing.
+
+    Each row is read on its own. A row `ledger.read_one` refuses (two state
+    labels, an unknown area) is left out of the result and passed to
+    `on_bad_row` with its issue number, so one bad row costs that row and not
+    the whole ledger: fleet#4 was one issue with two state labels failing every
+    tick of a night. With no `on_bad_row` the `LedgerError` raises as before,
+    so a caller that has not said what to do with a bad row is never handed a
+    ledger with a row silently missing.
     """
     rows = gh.list_issues("all")
+    readable: list[dict] = []
     packets: dict[int, dict] = {}
     for row in rows:
-        shallow = ledger_module.read_one(row, areas=areas)
+        try:
+            shallow = ledger_module.read_one(row, areas=areas)
+        except ledger_module.LedgerError as exc:
+            if on_bad_row is None:
+                raise
+            on_bad_row(row["number"], exc)
+            continue
+        readable.append(row)
         if shallow.state not in PACKET_STATES:
             continue
         comments = gh.get_issue(row["number"]).get("comments") or []
         found = current_packet(comments, answers=shallow.answers)
         if found is not None:
             packets[row["number"]] = found
-    return ledger_module.read(rows, packets, areas=areas, login=login)
+    # The packet only fills `blocked_on`, `packet` and `verdict`, none of which
+    # `read_one` validates, so a row that read shallow reads here too.
+    return ledger_module.read(readable, packets, areas=areas, login=login)
 
 
 def current_packet(comments: list[str], answers: int = 0) -> dict | None:

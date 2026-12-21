@@ -404,3 +404,63 @@ def test_an_answer_comment_on_an_unanswered_issue_does_not_drop_the_packet():
     tasks = {t.number: t for t in read_ledger(gh)}
     assert tasks[number].packet is not None
     assert tasks[number].packet["did"] == "the work"
+
+
+# ------------------------------------------------- an unreadable row (fleet#4)
+
+
+def test_an_unreadable_row_is_reported_and_left_out_rather_than_raised():
+    """fleet#4: issue 18 carried both `fleet:claimed` and `fleet:ready`, and
+    `ledger._state` refuses that. Raised out of `read_ledger`, it failed every
+    tick for 88 ticks and stopped every other task with it. The row is now left
+    out and handed to the caller, with its number and the error."""
+    gh = FakeGh()
+    bad = gh.create_issue("t", "b", ["fleet:claimed", "fleet:ready", "area:eval"])
+    good = gh.create_issue("t", "b", ["fleet:ready", "area:train"])
+    skipped = []
+    tasks = read_ledger(gh, on_bad_row=lambda number, exc: skipped.append((number, str(exc))))
+    assert [t.number for t in tasks] == [good]
+    assert [number for number, _ in skipped] == [bad]
+    assert "more than one state label" in skipped[0][1]
+
+
+def test_without_a_handler_an_unreadable_row_still_raises():
+    """A caller that has said nothing about bad rows is told, not given a
+    ledger with a row silently missing."""
+    import pytest
+
+    from fleet.ledger import LedgerError
+
+    gh = FakeGh()
+    gh.create_issue("t", "b", ["fleet:claimed", "fleet:ready", "area:eval"])
+    with pytest.raises(LedgerError, match="more than one state label"):
+        read_ledger(gh)
+
+
+def test_healthy_rows_read_the_same_with_a_handler_as_without():
+    """Per-row reading must not drop or change a row that parses: the same
+    tasks, packets included, and the handler is never called."""
+    from fleet import packet as packet_module
+
+    gh = FakeGh()
+    gh.create_issue("t", "b", ["fleet:ready", "area:eval"])
+    blocked = gh.create_issue("t", "b", ["fleet:blocked", "area:models"])
+    gh.comment(
+        blocked,
+        packet_module.render(
+            {
+                "schema": "fleet.handoff.v1",
+                "task": blocked,
+                "to": "blocked",
+                "blocked_on": 11,
+                "attempt": 1,
+            }
+        ),
+    )
+    done = gh.create_issue("t", "b", ["fleet:done", "area:train"])
+    gh.close_issue(done)
+    skipped = []
+    with_handler = read_ledger(gh, on_bad_row=lambda number, exc: skipped.append(number))
+    assert with_handler == read_ledger(gh)
+    assert len(with_handler) == 3
+    assert skipped == []

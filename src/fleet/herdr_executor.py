@@ -204,7 +204,20 @@ class HerdrExecutor:
                 # all, invisible to every label query.
                 self._ensure_runtime_labels(effect.add)
                 self.gh.add_labels(effect.task, list(effect.add))
-                self.gh.remove_labels(effect.task, list(effect.remove))
+                try:
+                    self.gh.remove_labels(effect.task, list(effect.remove))
+                except Exception as exc:
+                    # The add has landed, so the row may now carry two state
+                    # labels, which the ledger read refuses (fleet#4). Recorded
+                    # with the task first so the half-done move is visible, then
+                    # raised as before: this is gh failing, not herdr.
+                    message = (
+                        f"task {effect.task}: added {list(effect.add)} but could not "
+                        f"remove {list(effect.remove)}: {exc}"
+                    )
+                    _LOG.warning("%s", message)
+                    self.failures.append(message)
+                    raise
             elif isinstance(effect, Assign):
                 self.gh.assign(effect.task, effect.owner)
             elif isinstance(effect, Comment):

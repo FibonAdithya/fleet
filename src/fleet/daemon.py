@@ -143,6 +143,9 @@ class Daemon:
         self.tick_number = 0
         self.snapshot: FleetSnapshot | None = None
         self.failures: deque[str] = deque(maxlen=self.FAILURE_LIMIT)
+        #: Unreadable ledger rows already recorded in `failures`, with the
+        #: message recorded, so a row that stays broken is reported once.
+        self._unreadable: dict[int, str] = {}
         # The restart's whole memory. Scoped to this run id because one log file
         # holds several nights, and summing all of them starts tonight drained.
         #
@@ -170,7 +173,24 @@ class Daemon:
         budget, rather than the reverse.
         """
         self.tick_number += 1
-        ledger = read_ledger(self.gh, self.policy.area_names, login=self.login)
+        skipped: set[int] = set()
+
+        def _skip(number: int, exc: Exception) -> None:
+            # Recorded once while the row stays broken, not once per tick: the
+            # row stays unreadable until a human fixes its labels, and
+            # `failures` is bounded, so a per-tick entry would evict every other
+            # failure from `fleet status` within a night. A changed error, or
+            # the same row breaking again after it read cleanly, is new.
+            skipped.add(number)
+            message = f"task {number}: unreadable ledger row, skipped: {exc}"
+            if self._unreadable.get(number) == message:
+                return
+            self._unreadable[number] = message
+            _LOG.warning("tick %s %s", self.tick_number, message)
+            self.failures.append(message)
+
+        ledger = read_ledger(self.gh, self.policy.area_names, login=self.login, on_bad_row=_skip)
+        self._unreadable = {n: m for n, m in self._unreadable.items() if n in skipped}
         agents = self.executor.agents()
         # After the read, never before. `RealHerdr.unpriced` reports what the
         # LAST snapshot could not price, so asking first answers for the
@@ -178,7 +198,16 @@ class Daemon:
         # would be armed by data one tick stale -- including the tick that
         # lifts it.
         unpriced = sorted(self.executor.unpriced())
-        intents, state = decide(self.state, ledger, self.policy, agents, now)
+        # A skipped row is absent from the ledger decide sees, not gone from
+        # GitHub. decide's orphan pass retires any agent whose task has no live
+        # row, so we tell it which rows were skipped: unfrozen, a working agent
+        # on that row would be stopped and its worktree removed because its
+        # labels could not be read. decide, not a filter here, because decide
+        # also charges the intents it emits, and dropping a charged intent
+        # afterwards would leave `spent_usd` ahead of the run log.
+        intents, state = decide(
+            self.state, ledger, self.policy, agents, now, frozen=frozenset(skipped)
+        )
 
         if unpriced:
             # Drain, do not kill. Dropping the starts stops new spend; the reap

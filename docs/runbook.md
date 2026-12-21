@@ -102,6 +102,15 @@ give a systematically different answer: `Task.blocked_on` and a rebase
 handback both come from a handoff packet an open-only query never fetches, and
 that query also silently dropped the closed dependency that satisfies an
 UNBLOCK. Now the preview is the same answer the next real tick would give.
+A row the reader cannot parse, such as an issue left with two `fleet:` state
+labels, is skipped by both: the daemon lists it in `fleet status` failures as
+`task N: unreadable ledger row, skipped: ...` and leaves its agent alone, and
+`fleet plan` prints `skipped #N: ...`. Fix the labels by hand; the row is read
+again on the next tick. While a skipped row has a running agent, fleet starts
+no new task and no integrator, because that agent's area and state cannot be
+read, so area exclusion and the integrator lock cannot be checked against it.
+Tasks already running continue. A fleet that goes quiet with a skipped row in
+`fleet status` is waiting for that row's labels to be fixed.
 
 Runs one tick of `decide()`, prints the intents, and writes nothing. The
 client is wrapped so that every method outside a read allowlist raises — deny
@@ -522,6 +531,13 @@ prefix:
   task reads dirty.
 - `chain status exited ...` or `output unreadable`: the last good status is
   kept, so nothing is released on one bad read.
+- `unreadable ledger row, skipped: <error>`: the issue's labels cannot be read,
+  for example two `fleet:` state labels. Recorded once while the row stays
+  broken. Fix the labels by hand.
+- `added [...] but could not remove [...]: <error>`: a label move half-landed,
+  so the issue now carries both its old and new state labels. The tick that hit
+  it also fails and records its own `tick N failed` line. Remove the old label by
+  hand.
 
 ## Known warts
 
