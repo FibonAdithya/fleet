@@ -898,12 +898,22 @@ def decide(
     # agent that nothing else can stop, and its cost counts against the ceiling
     # until something does. DISPATCH and UNBLOCK must not act on a closed row,
     # so the filter cannot stay one blanket call shared by all three phases.
-    intents += _reap(ledger, policy, agents, observations, now, dict(prev.dispatched),
-                     frozen=frozen, skip=start_failed)
+    intents += _reap(
+        ledger,
+        policy,
+        agents,
+        observations,
+        now,
+        dict(prev.dispatched),
+        frozen=frozen,
+        skip=start_failed,
+    )
     intents += _adopt(open_ledger, policy, now)
     intents += _unblock(open_ledger, ledger)
     intents += _unroutable(open_ledger, policy)
-    intents += _dispatch(open_ledger, policy, agents, prev.spent_usd, frozen=frozen, skip=start_failed)
+    intents += _dispatch(
+        open_ledger, policy, agents, prev.spent_usd, frozen=frozen, skip=start_failed
+    )
     # An observation describes one agent's sequence, so it dies with that agent:
     # carried forward past the reap, the task's NEXT agent inherits a `since`
     # from the dead one -- a stall timer already running before the replacement
