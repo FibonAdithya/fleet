@@ -164,8 +164,10 @@ night by summing this file's entries for the same run id. What a restart
 loses is bounded and listed at `FleetState` in `src/fleet/model.py`: idle
 timers restart, so a stall in progress is noticed up to `stall_minutes` late
 rather than forgotten; a live task may get one extra continuation; a stuck
-agent may be charged once more; and a task whose starts keep failing gets up to
-`max_attempts` more before it is escalated.
+agent may be charged once more; a task whose starts keep failing gets up to
+`max_attempts` more before it is escalated; and a ledger row that is still
+unreadable is reported once more in `fleet status`, because the rows already
+reported are kept only in memory (`Daemon._unreadable`), not in `FleetState`.
 
 **What counts as a stall.** An agent is released as `stalled` when, for
 `stall_minutes`, neither herdr's `state_change_seq` nor the combined size of its
