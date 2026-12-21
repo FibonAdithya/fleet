@@ -202,6 +202,60 @@ def _fail(task: Task, reason: str, policy: Policy) -> Intent:
     return Release(task=task.number, reason=reason, attempt=attempt)
 
 
+def _failed_starts(
+    prev: FleetState, ledger: list[Task], agents: list[AgentState]
+) -> dict[int, int]:
+    """Consecutive starts per task that produced no agent, counting this tick.
+
+    A start is failed when the previous tick started the task (Dispatch or
+    Continue, `prev.started`) and this tick's snapshot has no agent for it. A
+    task this run did not start is never counted, so a claimed row with no agent
+    after a daemon restart is still drift and is still released.
+
+    An agent seen for the task ends the run of failures, whenever it is seen. A
+    closed row, or one gone from the ledger, has nothing left to escalate.
+    Escalation drops the entry too, in `decide`, once the intent exists.
+    """
+    seen = {a.task for a in agents}
+    open_rows = {t.number for t in ledger if t.is_open}
+    counts = dict(prev.failed_starts)
+    for task in prev.started:
+        if task not in seen:
+            counts[task] = counts.get(task, 0) + 1
+    return {t: n for t, n in counts.items() if t not in seen and t in open_rows}
+
+
+def _start_failures(ledger: list[Task], policy: Policy, failed: dict[int, int]) -> list[Intent]:
+    """A human, once a task's starts have produced no agent `max_attempts` times.
+
+    Neither of fleet#2's loops had a counter. A claimed task whose start failed
+    was released with its attempt held at the cap (see `_reap`'s drift branch)
+    and dispatched again; a REVIEW task whose continuation failed is left alone
+    by REAP and was continued again. Both repeat every tick because whatever
+    made the start fail -- a leftover worktree path, a dialog -- is still there
+    on the next one. The effective cap, so an owner's answer buys new starts.
+    """
+    out: list[Intent] = []
+    for task in ledger:
+        count = failed.get(task.number, 0)
+        if count == 0 or task.state not in (*_LIVE, "ready"):
+            continue
+        max_attempts, _, _ = effective_caps(policy, task)
+        if count >= max_attempts:
+            out.append(
+                Escalate(
+                    task=task.number,
+                    reason="start_failed",
+                    detail=(
+                        f"{count} starts in a row produced no agent. "
+                        "`fleet status` lists the start failures; "
+                        "the run log has each attempt."
+                    ),
+                )
+            )
+    return out
+
+
 def _advance(task: Task) -> list[Intent]:
     """A clean exit, routed by its packet.
 
@@ -282,6 +336,7 @@ def _reap(
     now: datetime,
     dispatched: dict[int, str],
     frozen: frozenset[int] = frozenset(),
+    skip: frozenset[int] = frozenset(),
 ) -> list[Intent]:
     """Status first, cost second, per spec §5's table read in order.
 
@@ -348,6 +403,11 @@ def _reap(
                 intents.append(Close(task=task.number))
             continue
         if task.state not in _LIVE:
+            continue
+        if task.number in skip:
+            # Escalated this tick for starts that produced no agent
+            # (`_start_failures`). It has no agent, so nothing below applies but
+            # the drift release, which would put it back up for dispatch.
             continue
         agent = by_task.get(task.number)
         if (agent is None or agent.status == "done") and _is_rebase_handback(task):
@@ -637,6 +697,7 @@ def _dispatch(
     agents: list[AgentState],
     spent_usd: float,
     frozen: frozenset[int] = frozenset(),
+    skip: frozenset[int] = frozenset(),
 ) -> list[Intent]:
     committed = spent_usd + sum(a.cost_usd for a in agents)
     # No `fleet_usd > 0` guard: that turned a misconfigured ceiling into no
@@ -696,7 +757,7 @@ def _dispatch(
             break
         if task.state not in _CONTINUATIONS or not task.auto_ok:
             continue
-        if task.number in busy:
+        if task.number in busy or task.number in skip:
             continue
         if _writes_integration(task) and (integrating or running_integrators or frozen_running):
             continue
@@ -734,7 +795,7 @@ def _dispatch(
             break
         if task.state != "ready" or not task.auto_ok:
             continue
-        if task.number in busy:
+        if task.number in busy or task.number in skip:
             continue
         role = _role_for(task, policy)
         if role is None:
@@ -760,6 +821,10 @@ def _dispatch(
             integrating = True
         free -= 1
     return intents
+
+
+def _escalated(intents: list[Intent]) -> set[int]:
+    return {i.task for i in intents if isinstance(i, Escalate)}
 
 
 def _stopped(intents: list[Intent]) -> set[int]:
@@ -823,16 +888,21 @@ def decide(
     emits no intent for them, so no agent of theirs is retired or charged."""
     observations = _observe(prev, agents, now)
     open_ledger = _open(ledger)
-    intents: list[Intent] = []
+    # Starts that produced no agent, counted first: a task at its cap is
+    # escalated here and neither reaped nor started again this tick.
+    failed = _failed_starts(prev, ledger, agents)
+    intents: list[Intent] = _start_failures(open_ledger, policy, failed)
+    start_failed = frozenset(i.task for i in intents)
     # REAP sees EVERY row. A CLOSED row still labelled fleet:claimed has a live
     # agent that nothing else can stop, and its cost counts against the ceiling
     # until something does. DISPATCH and UNBLOCK must not act on a closed row,
     # so the filter cannot stay one blanket call shared by all three phases.
-    intents += _reap(ledger, policy, agents, observations, now, dict(prev.dispatched), frozen)
+    intents += _reap(ledger, policy, agents, observations, now, dict(prev.dispatched),
+                     frozen=frozen, skip=start_failed)
     intents += _adopt(open_ledger, policy, now)
     intents += _unblock(open_ledger, ledger)
     intents += _unroutable(open_ledger, policy)
-    intents += _dispatch(open_ledger, policy, agents, prev.spent_usd, frozen)
+    intents += _dispatch(open_ledger, policy, agents, prev.spent_usd, frozen=frozen, skip=start_failed)
     # An observation describes one agent's sequence, so it dies with that agent:
     # carried forward past the reap, the task's NEXT agent inherits a `since`
     # from the dead one -- a stall timer already running before the replacement
@@ -873,5 +943,12 @@ def decide(
         spent_usd=prev.spent_usd + sum(charges.values()),
         dispatched=tuple(sorted(carried.items())),
         charged=tuple(sorted((t, c) for t, c in charged.items() if t not in started)),
+        started=tuple(sorted(started)),
+        # Dropped on any escalation: the task is a human's now, and an owner's
+        # answer that puts it back starts a fresh count against the cap the
+        # answer raised (`effective_caps`).
+        failed_starts=tuple(
+            sorted((t, n) for t, n in failed.items() if t not in _escalated(intents))
+        ),
     )
     return intents, state

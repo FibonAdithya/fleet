@@ -514,3 +514,23 @@ def test_a_running_agent_spends_the_slot_a_continuation_would_need():
     agents = [AgentState(task=1, status="working", change_seq=1)]
     intents, _ = decide(FleetState(), [live(1), staged(2, "review")], small, agents, T0)
     assert continued(intents) == []
+
+
+def test_a_continuation_that_never_produces_an_agent_escalates_at_the_attempt_cap():
+    """fleet#2's second shape: task 13 sat at REVIEW and was continued 129
+    times, every start refused by `worktree create`, and nothing counted the
+    failures -- a REVIEW row with no agent is left alone by REAP, so pass 1
+    continued it again every tick. Catches counting only Dispatch starts."""
+    task = staged(1, "review")
+    state = FleetState()
+    for tick in range(POLICY.max_attempts):
+        intents, state = decide(state, [task], POLICY, [], T0)
+        assert continued(intents) == [1], tick
+        assert only_escalations(intents) == [], tick
+    intents, state = decide(state, [task], POLICY, [], T0)
+    assert [(e.task, e.reason) for e in only_escalations(intents)] == [(1, "start_failed")]
+    assert continued(intents) == []
+
+
+def only_escalations(intents):
+    return [i for i in intents if isinstance(i, Escalate)]

@@ -23,6 +23,7 @@ REASON_TEXT: dict[str, str] = {
     "over_budget": "The agent spent more than the per-task cost ceiling.",
     "unroutable": "No agent kind is configured to take this task's class.",
     "unroutable_stage": "No agent kind is configured to take this task's next stage.",
+    "start_failed": "Fleet started an agent for this task repeatedly and no agent ever appeared.",
 }
 
 

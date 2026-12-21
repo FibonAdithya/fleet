@@ -159,6 +159,20 @@ class FleetState:
     # caught mid-stubborn-stop can be charged once more -- bounded by one
     # duplicate per restart per stuck agent, against a per-tick leak.
     charged: tuple[tuple[int, float], ...] = ()
+    # The tasks this tick started an agent on, by Dispatch or Continue. The
+    # next tick reads it to tell a start that produced no agent from ordinary
+    # drift: `dispatched` above records continuations only, and a claimed row
+    # with no agent looks the same whether we started it a tick ago or a
+    # restarted daemon has never seen it.
+    started: tuple[int, ...] = ()
+    # task -> how many starts in a row produced no agent (fleet#2). Run-scoped
+    # and NOT reset by a Release: a start that fails every tick cycles
+    # Dispatch -> no agent -> Release -> Dispatch, so a count that reset on
+    # leaving CLAIMED would never pass 1 and the task would be started all
+    # night. Reset only when an agent for the task is seen, or when the task is
+    # escalated or closed. Disposable like the rest: a restart forgets it, and
+    # costs at most `max_attempts` more failed starts per task.
+    failed_starts: tuple[tuple[int, int], ...] = ()
 
     def observation(self, task: int) -> Observation | None:
         return dict(self.seen).get(task)
