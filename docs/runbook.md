@@ -356,11 +356,11 @@ It reaches herdr via a `SessionStart` hook on the run box that calls
 `pane.report_agent_session`: `~/.codex/herdr-agent-state.sh` for codex, and
 `~/.claude/hooks/herdr-agent-state.sh` registered in `~/.claude/settings.json`
 for Claude. Nothing in this repo can confirm it is installed, and
-`herdr integration status` checks only the script, not the settings entry. On
-tig-adi the Claude entry was lost when `~/.claude/settings.json` was rewritten, and two
-fairvalue nights (2026-12-21) recorded every agent as free.
+`herdr integration status` checks only the script, not the settings entry. If
+the entry is lost, for example when `~/.claude/settings.json` is rewritten,
+herdr reports no session id and every agent reads as free.
 
-`parse_snapshot` now refuses that case for an agent herdr reports as `working`
+`parse_snapshot` refuses that case for an agent herdr reports as `working`
 or `done`: the hook runs before the agent takes its first prompt, so an agent
 that has taken one and has no id is missing the hook. The message names
 `herdr integration install <kind>` and goes to `unpriced`, which drains the
