@@ -730,8 +730,16 @@ def test_an_agent_whose_stop_keeps_failing_is_charged_once(cfg, tmp_path):
 # ------------------------------------------------- an unreadable row (fleet#4)
 
 #: Issue 18 on the night of 2026-12-20: two state labels, which `ledger._state`
-#: refuses to read.
-TWO_STATES = ["fleet:claimed", "fleet:ready", "fleet:attempt-1", "area:train", "class:patch"]
+#: refuses to read. Dispatchable as either state, so a mutation that reads it
+#: as one of them draws an intent.
+TWO_STATES = [
+    "fleet:claimed",
+    "fleet:ready",
+    "fleet:attempt-1",
+    "area:train",
+    "class:patch",
+    "fleet:auto-ok",
+]
 
 
 def _logged_tasks(tmp_path):
