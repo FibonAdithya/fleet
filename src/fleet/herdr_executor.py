@@ -13,6 +13,7 @@ import re
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 
 from fleet import labels as labels_module
 from fleet import packet as packet_module
@@ -48,6 +49,29 @@ _FAILURE_LIMIT = 64
 # chain refuses an answers file over this many bytes, so the prompt does too.
 _ANSWERS_MAX_BYTES = 65536
 _ANSWERS_HEADING = "# Owner answers (from Telegram)"
+#: How many saved screens `<run log dir>/screens/` keeps. One is written per
+#: stop, every night, so without a bound the directory only grows. Each file is
+#: at most `herdr.SCREEN_LINES` lines.
+SCREENS_KEEP = 512
+#: A saved screen's name, `<task>-<UTC time>.txt`; the time sorts as text.
+_SCREEN_NAME = re.compile(r"^\d+-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\dZ)\.txt$")
+
+
+def _prune_screens(directory: Path) -> None:
+    """Delete all but the newest `SCREENS_KEEP` saved screens in `directory`.
+
+    Newest by the time in the name, which `_save_screen` writes from the
+    injected clock, so the order does not depend on file mtimes. A file whose
+    name is not a saved screen's is left alone.
+    """
+    saved = []
+    for path in directory.iterdir():
+        match = _SCREEN_NAME.match(path.name)
+        if match:
+            saved.append((match.group(1), path.name, path))
+    saved.sort()
+    for _, _, path in saved[: max(0, len(saved) - SCREENS_KEEP)]:
+        path.unlink(missing_ok=True)
 
 
 def slug_of(title: str) -> str:
@@ -268,13 +292,29 @@ class HerdrExecutor:
         `HerdrError` only, so a missing role prompt (FileNotFoundError) still
         raises. That is a policy error identical for every task, and burning
         every task's attempt budget against it, silently, is not recovery.
+
+        A failed `start_agent` is reaped here, in the same tick, with the same
+        `_stop` a retire uses. `RealHerdr.start_agent` refuses to prompt an
+        agent sitting in a dialog, and leaves that agent running: herdr reports
+        it `blocked` at the trust dialog, which the next tick would fail as
+        dirty, but `idle` at a one-time settings dialog, which reads as a done
+        agent waiting for its packet and would hold the slot and the worktree
+        until the stall timer. After the reap the next tick sees no agent and
+        releases the task as above.
         """
         try:
-            self._start(effect)
+            prompt = self._prepare(effect)
         except HerdrError as exc:
             self._record(effect.task, "start agent", exc)
+            return
+        try:
+            self.herdr.start_agent(effect.task, effect.role, prompt)
+        except HerdrError as exc:
+            self._record(effect.task, "start agent", exc)
+            self._stop(effect.task)
 
-    def _start(self, effect: StartAgent) -> None:
+    def _prepare(self, effect: StartAgent) -> str:
+        """Create the worktree and assign the task. Returns the agent's prompt."""
         issue = self.gh.get_issue(effect.task)
         self.herdr.create_worktree(effect.task, slug_of(issue.get("title", "")), effect.base)
         # Ownership is written here because this is the layer that knows the
@@ -282,9 +322,7 @@ class HerdrExecutor:
         # gh fails the whole edit on an assignee it cannot resolve.
         if self.owner:
             self.gh.assign(effect.task, self.owner)
-        self.herdr.start_agent(
-            effect.task, effect.role, build_prompt(self.cfg, self.gh, effect.task, effect.role)
-        )
+        return build_prompt(self.cfg, self.gh, effect.task, effect.role)
 
     def _stop(self, task: int) -> None:
         """Stop the agent, then remove its worktree. Neither may kill the tick.
@@ -357,6 +395,12 @@ class HerdrExecutor:
             return None
 
     def _save_screen(self, task: int, screen: str) -> None:
+        """Write the screen, then prune the directory to `SCREENS_KEEP` files.
+
+        A saved screen is logged and not added to `failures`: that record is
+        bounded and is what `fleet status` shows, and a night of clean retires
+        would push every real failure out of it. Only a failed write is one.
+        """
         stamp = self.clock().astimezone(UTC).strftime("%Y-%m-%dT%H-%M-%SZ")
         path = self.cfg.runlog_path.parent / "screens" / f"{task}-{stamp}.txt"
         try:
@@ -367,9 +411,13 @@ class HerdrExecutor:
             _LOG.warning("%s", message)
             self.failures.append(message)
             return
-        message = f"task {task}: saved the last screen to {path}"
-        _LOG.info("%s", message)
-        self.failures.append(message)
+        _LOG.info("task %s: saved the last screen to %s", task, path)
+        try:
+            _prune_screens(path.parent)
+        except OSError as exc:
+            message = f"task {task}: could not prune the saved screens in {path.parent}: {exc}"
+            _LOG.warning("%s", message)
+            self.failures.append(message)
 
     def _stop_agent(self, task: int) -> bool:
         """Stop the agent. True when it is known not to be running afterwards."""

@@ -1144,6 +1144,24 @@ def test_real_read_screen_falls_back_to_the_pane_when_the_agent_is_gone(tmp_path
     )
 
 
+def test_real_read_screen_of_a_task_with_no_workspace_answers_agent_not_found(tmp_path):
+    """Catches the real client raising a code-less `no herdr workspace` where
+    the fake raises `agent_not_found`. The executor suppresses only the latter,
+    so offline tests would never see the extra failure line the box produces
+    when an agent and its workspace are both gone."""
+    run = RecordingRun(
+        {
+            **_captured_replies(),
+            ("herdr", "agent", "read"): HerdrError("gone", code="agent_not_found"),
+        }
+    )
+    herdr = _real(tmp_path, run)
+    with pytest.raises(HerdrError) as caught:
+        herdr.read_screen(1)
+    assert caught.value.code == "agent_not_found"
+    assert not run.herdr_calls("herdr", "pane", "read")
+
+
 def test_the_fake_reads_a_scripted_screen(tmp_path):
     fake = FakeHerdr(tmp_path)
     fake.create_worktree(task=1, slug="lid", base="integration")

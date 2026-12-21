@@ -1008,7 +1008,9 @@ class RealHerdr:
 
         The pane is the fallback because an agent that has exited is no longer
         a registered agent, and `agent read` then answers `agent_not_found`;
-        the pane still holds what it last showed.
+        the pane still holds what it last showed. A task with no workspace has
+        no pane either, and then the `agent_not_found` is what propagates, the
+        same code `FakeHerdr.read_screen` raises for it.
         """
         try:
             return self._run(
@@ -1024,7 +1026,12 @@ class RealHerdr:
         except HerdrError as exc:
             if exc.code not in AGENT_ABSENT_CODES:
                 raise
-        pane = self.panes.get(task) or self._pane_of(task)
+            absent = exc
+        pane = self.panes.get(task)
+        if pane is None:
+            if (self.workspaces.get(task) or self._workspace_of(task)) is None:
+                raise absent
+            pane = self._pane_of(task)
         return self._run(
             "herdr", "pane", "read", pane, "--source", "recent", "--lines", str(SCREEN_LINES)
         )

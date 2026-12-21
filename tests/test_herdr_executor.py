@@ -354,7 +354,89 @@ def test_a_stop_saves_the_last_screen_before_removing_the_worktree(cfg):
     assert herdr.saved_before_removal == [name]
     assert (screens / name).read_text() == herdr.screens[number]
     assert number in herdr.removed
-    assert any(str(screens / name) in line and f"task {number}" in line for line in ex.failures)
+
+
+def test_a_saved_screen_is_not_recorded_as_a_failure(cfg):
+    """Catches the save writing to `failures`. That record is bounded at 64 and
+    is what `fleet status` shows, so a night of clean retires would push every
+    real failure out of it and show itself there as one."""
+    gh, herdr = FakeGh(), FakeHerdr()
+    _role(cfg)
+    number = _issue(gh)
+    ex = _executor(cfg, gh, herdr)
+    ex.apply([StartAgent(task=number, role="implementer", base="integration")])
+    herdr.screens[number] = "last screen"
+    ex.apply([StopAgent(task=number)])
+    assert list((cfg.runlog_path.parent / "screens").glob(f"{number}-*.txt"))
+    assert list(ex.failures) == []
+
+
+def test_a_screen_that_cannot_be_written_is_recorded_and_the_removal_still_runs(cfg):
+    """Catches an OSError from the write escaping `_stop` (it would skip the
+    removal and kill the tick) or being swallowed without a record."""
+    gh, herdr = FakeGh(), FakeHerdr()
+    _role(cfg)
+    number = _issue(gh)
+    # A file where the directory goes makes the mkdir raise.
+    cfg.runlog_path.parent.mkdir(parents=True, exist_ok=True)
+    (cfg.runlog_path.parent / "screens").write_text("not a directory")
+    ex = _executor(cfg, gh, herdr)
+    ex.apply([StartAgent(task=number, role="implementer", base="integration")])
+    herdr.screens[number] = "last screen"
+    ex.apply([StopAgent(task=number)])
+    assert number in herdr.removed
+    assert any(f"task {number}: could not save the last screen" in line for line in ex.failures), (
+        list(ex.failures)
+    )
+
+
+class _UnstoppableHerdr(FakeHerdr):
+    def stop_agent(self, task: int) -> None:
+        raise HerdrError(f"herdr agent send-keys fleet-{task} failed", code="invalid_key")
+
+
+def test_a_stop_that_fails_writes_no_screen_file(cfg):
+    """Catches saving before the stop's guard: a stop that keeps failing
+    re-emits every tick, and would write a file every tick."""
+    gh, herdr = FakeGh(), _UnstoppableHerdr()
+    _role(cfg)
+    number = _issue(gh)
+    ex = _executor(cfg, gh, herdr)
+    ex.apply([StartAgent(task=number, role="implementer", base="integration")])
+    herdr.screens[number] = "last screen"
+    ex.apply([StopAgent(task=number)])
+    assert number not in herdr.removed
+    screens = cfg.runlog_path.parent / "screens"
+    assert not screens.exists() or list(screens.iterdir()) == []
+
+
+def test_the_screens_directory_keeps_only_the_newest_files(cfg, monkeypatch):
+    """Catches an unbounded screens directory: one file per stop, every night,
+    with nothing pruning it. The oldest go first, by the time in the name."""
+    import fleet.herdr_executor as executor_module
+
+    monkeypatch.setattr(executor_module, "SCREENS_KEEP", 3)
+    screens = cfg.runlog_path.parent / "screens"
+    screens.mkdir(parents=True)
+    old = [
+        "7-2026-12-01T00-00-00Z.txt",
+        "12-2026-12-02T00-00-00Z.txt",
+        "3-2026-12-03T00-00-00Z.txt",
+    ]
+    for name in old:
+        (screens / name).write_text("old")
+    # Not a saved screen; the pruning must leave it alone.
+    (screens / "notes.md").write_text("operator's own file")
+    gh, herdr = FakeGh(), FakeHerdr()
+    _role(cfg)
+    number = _issue(gh)
+    ex = HerdrExecutor(herdr, gh, cfg, owner="FibonAdithya", clock=lambda: _STOPPED_AT)
+    ex.apply([StartAgent(task=number, role="implementer", base="integration")])
+    herdr.screens[number] = "last screen"
+    ex.apply([StopAgent(task=number)])
+    assert sorted(p.name for p in screens.iterdir()) == sorted(
+        [*old[1:], f"{number}-2026-12-20T23-16-05Z.txt", "notes.md"]
+    )
 
 
 class _UnreadableHerdr(FakeHerdr):
