@@ -161,9 +161,9 @@ The run log (`[daemon] runlog`, default `<repo>/.fleet/run.jsonl`) is the
 night's durable memory: every intent the daemon decided on, with the cost it
 finalised, one JSON line per entry. A restart rebuilds `spent_usd` for the
 night by summing this file's entries for the same run id. What a restart
-loses is bounded and listed at `FleetState` in `src/fleet/model.py`: idle
-timers restart, so a stall in progress is noticed up to `stall_minutes` late
-rather than forgotten; a live task may get one extra continuation; a stuck
+loses is bounded. `FleetState` in `src/fleet/model.py` lists all but the last
+of these: idle timers restart, so a stall in progress is noticed up to
+`stall_minutes` late rather than forgotten; a live task may get one extra continuation; a stuck
 agent may be charged once more; a task whose starts keep failing gets up to
 `max_attempts` more before it is escalated; and a ledger row that is still
 unreadable is reported once more in `fleet status`, because the rows already
