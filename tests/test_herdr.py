@@ -7,7 +7,15 @@ from pathlib import Path
 import pytest
 
 from fleet.cost import ClaudeProvider, UnpricedModel
-from fleet.herdr import STATUS, FakeHerdr, HerdrError, error_code, parse_snapshot, task_of
+from fleet.herdr import (
+    DIALOG_MARKERS,
+    STATUS,
+    FakeHerdr,
+    HerdrError,
+    error_code,
+    parse_snapshot,
+    task_of,
+)
 from fleet.model import MULTIPLE_MODELS, AgentSpec, AgentState
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/herdr/snapshot-fleet.json"
@@ -981,10 +989,16 @@ def _started(tmp_path, replies=None):
 
 def test_real_start_agent_does_not_prompt_an_agent_that_blocked(tmp_path):
     """Catches ignoring the wait result: rc 0 from `wait --until blocked` is
-    herdr saying the agent is waiting for input, which at start is a dialog."""
+    herdr saying the agent is waiting for input, which at start is a dialog.
+
+    The screen here has no `DIALOG_MARKERS` text (the trust dialog with its
+    footer cut off), so the wait result is the only thing that can stop the
+    prompt, and a start that ignored it would send it."""
+    screen = TRUST_SCREEN.rsplit("\n", 1)[0]
+    assert not any(marker in screen for marker in DIALOG_MARKERS)
     herdr, run = _started(
         tmp_path,
-        {("herdr", "agent", "wait"): "", ("herdr", "agent", "read"): TRUST_SCREEN},
+        {("herdr", "agent", "wait"): "", ("herdr", "agent", "read"): screen},
     )
     with pytest.raises(HerdrError, match="dialog") as caught:
         herdr.start_agent(task=1, role="implementer", prompt="do the thing")
